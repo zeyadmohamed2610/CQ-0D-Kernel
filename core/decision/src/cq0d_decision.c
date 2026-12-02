@@ -15,9 +15,12 @@ static bool cq0d_policy_is_valid(const cq0d_hard_policy_t *policy)
     }
 
     if ((policy->struct_size != (uint32_t)sizeof(*policy)) ||
+        (policy->reserved != 0U) ||
         (policy->policy_generation == 0ULL) ||
         (policy->taint_mode < CQ0D_TAINT_MODE_STICKY_LIFETIME) ||
         (policy->taint_mode > CQ0D_TAINT_MODE_HYBRID_FLOOR_STICKY) ||
+        ((policy->replay_truncation_policy != CQ0D_REPLAY_POLICY_SEQUENCE_BOUNDED_AFTER_WINDOW) &&
+         (policy->replay_truncation_policy != CQ0D_REPLAY_POLICY_ABSTAIN_UNTIL_EPOCH_ROTATION)) ||
         (policy->padding[0] != 0U)) {
         return false;
     }
@@ -57,7 +60,8 @@ static bool cq0d_has_telemetry_gap(
         return true;
     }
 
-    if ((store != NULL) && store->stream_telemetry_incomplete) {
+    if ((store != NULL) &&
+        (store->stream_telemetry_incomplete || store->capacity_degraded)) {
         return true;
     }
 
@@ -168,10 +172,6 @@ cq0d_floor_eval_t cq0d_eval_hard_policy_floor(
         return eval;
     }
 
-    /*
-     * Sticky floor secret rule applies only in STICKY_LIFETIME or HYBRID_FLOOR_STICKY;
-     * TIME_WINDOW_BOUNDED routes unsigned secret taint through time-window evaluation.
-     */
     if (policy->deny_protected_secret_unsigned_external &&
         ((policy->taint_mode == CQ0D_TAINT_MODE_STICKY_LIFETIME) ||
          (policy->taint_mode == CQ0D_TAINT_MODE_HYBRID_FLOOR_STICKY)) &&
@@ -267,7 +267,6 @@ cq0d_behavior_eval_t cq0d_eval_behavioral_state(
             return eval;
         }
 
-        /* Explicit separation: open without verified read never triggers read taint deny. */
         if ((ctx->protected_open_count > 0U) &&
             (ctx->protected_read_success_count == 0U)) {
             eval.signal = CQ0D_BEHAVIOR_BENIGN;
@@ -313,6 +312,8 @@ cq0d_decision_status_t cq0d_decision_evaluate(
     cq0d_behavior_eval_t behavior_eval;
     bool incomplete_telemetry;
     bool unsupported_coverage;
+    bool abstain_for_replay;
+    bool overflow_rejected_lifetime;
 
     if ((request == NULL) ||
         (out_result == NULL) ||
@@ -348,8 +349,12 @@ cq0d_decision_status_t cq0d_decision_evaluate(
     out_result->evaluation_duration_ns = request->evaluation_duration_ns;
     out_result->context_freshness = CQ0D_FRESHNESS_MISSING;
     out_result->process_freshness = CQ0D_FRESHNESS_MISSING;
+    out_result->agent_freshness = CQ0D_FRESHNESS_MISSING;
+    out_result->source_freshness = CQ0D_FRESHNESS_MISSING;
     out_result->collector_freshness = CQ0D_FRESHNESS_MISSING;
     out_result->stream_freshness = CQ0D_FRESHNESS_MISSING;
+    out_result->replay_history_truncated = request->store->replay_history_truncated;
+    out_result->capacity_degraded = request->store->capacity_degraded;
     out_result->is_synthetic_evaluation =
         (request->profile == CQ0D_PROFILE_SYNTHETIC_TEST) ||
         cq0d_event_is_synthetic(request->event);
@@ -388,10 +393,21 @@ cq0d_decision_status_t cq0d_decision_evaluate(
     }
 
     ctx = cq0d_context_find_by_lifetime(request->store, &request->event->process_id);
+    overflow_rejected_lifetime =
+        (ctx == NULL) &&
+        cq0d_context_is_lifetime_overflow_rejected(request->store, &request->event->process_id);
+
     out_result->process_freshness = cq0d_context_compute_process_freshness(
         request->store,
         ctx,
         request->policy->max_process_idle_ns,
+        request->eval_now_ns);
+    out_result->agent_freshness = cq0d_context_compute_agent_freshness(
+        request->store,
+        request->eval_now_ns);
+    out_result->source_freshness = cq0d_context_compute_source_freshness(
+        request->store,
+        request->event->source,
         request->eval_now_ns);
     out_result->collector_freshness = cq0d_context_compute_collector_freshness(
         request->store,
@@ -415,11 +431,13 @@ cq0d_decision_status_t cq0d_decision_evaluate(
     incomplete_telemetry = cq0d_has_telemetry_gap(request->event, request->store, ctx);
     unsupported_coverage = cq0d_has_unsupported_coverage(
         request->event->coverage_flags | ((ctx != NULL) ? ctx->observed_coverage_flags : 0U));
+    abstain_for_replay =
+        request->store->replay_history_truncated &&
+        (request->policy->abstain_on_replay_truncation ||
+         (request->policy->replay_truncation_policy == CQ0D_REPLAY_POLICY_ABSTAIN_UNTIL_EPOCH_ROTATION));
+
     out_result->context_telemetry_incomplete =
-        incomplete_telemetry ||
-        unsupported_coverage ||
-        (request->policy->abstain_on_replay_truncation &&
-         request->store->replay_history_truncated);
+        incomplete_telemetry || unsupported_coverage || abstain_for_replay || overflow_rejected_lifetime;
 
     /* Layer 1: Deterministic Hard Policy Floor. */
     floor_eval = cq0d_eval_hard_policy_floor(request->event, ctx, request->policy);
@@ -435,7 +453,20 @@ cq0d_decision_status_t cq0d_decision_evaluate(
         return CQ0D_DECISION_OK;
     }
 
-    /* Layer 3 safety gates: missing/stale/delayed/incomplete yields ABSTAIN, never ALLOW. */
+    /* Layer 3 safety gates: missing/uninitialized/stale/delayed/incomplete yields ABSTAIN. */
+    if (overflow_rejected_lifetime) {
+        out_result->context_telemetry_incomplete = true;
+        cq0d_finalize_result(
+            out_result,
+            CQ0D_ACTION_ABSTAIN,
+            CQ0D_REASON_ABSTAIN_CAPACITY_OVERFLOW,
+            CQ0D_CERTAINTY_UNCERTAIN_OR_DEGRADED,
+            0U,
+            request->event,
+            NULL);
+        return CQ0D_DECISION_OK;
+    }
+
     if ((out_result->process_freshness == CQ0D_FRESHNESS_MISSING) &&
         request->policy->abstain_on_stale_or_missing_context) {
         out_result->context_telemetry_incomplete = true;
@@ -447,6 +478,20 @@ cq0d_decision_status_t cq0d_decision_evaluate(
             0U,
             request->event,
             NULL);
+        return CQ0D_DECISION_OK;
+    }
+
+    if (((out_result->agent_freshness == CQ0D_FRESHNESS_MISSING) ||
+         (out_result->source_freshness == CQ0D_FRESHNESS_MISSING)) &&
+        request->policy->abstain_on_stale_or_missing_context) {
+        cq0d_finalize_result(
+            out_result,
+            CQ0D_ACTION_ABSTAIN,
+            CQ0D_REASON_ABSTAIN_COLLECTOR_NOT_INITIALIZED,
+            CQ0D_CERTAINTY_UNCERTAIN_OR_DEGRADED,
+            0U,
+            request->event,
+            ctx);
         return CQ0D_DECISION_OK;
     }
 
@@ -463,7 +508,20 @@ cq0d_decision_status_t cq0d_decision_evaluate(
         return CQ0D_DECISION_OK;
     }
 
-    if ((out_result->collector_freshness != CQ0D_FRESHNESS_FRESH) &&
+    if ((out_result->agent_freshness == CQ0D_FRESHNESS_STALE) &&
+        request->policy->abstain_on_stale_or_missing_context) {
+        cq0d_finalize_result(
+            out_result,
+            CQ0D_ACTION_ABSTAIN,
+            CQ0D_REASON_ABSTAIN_STALE_AGENT,
+            CQ0D_CERTAINTY_UNCERTAIN_OR_DEGRADED,
+            0U,
+            request->event,
+            ctx);
+        return CQ0D_DECISION_OK;
+    }
+
+    if ((out_result->source_freshness == CQ0D_FRESHNESS_STALE) &&
         request->policy->abstain_on_stale_or_missing_context) {
         cq0d_finalize_result(
             out_result,
@@ -489,11 +547,35 @@ cq0d_decision_status_t cq0d_decision_evaluate(
         return CQ0D_DECISION_OK;
     }
 
+    if (request->store->capacity_degraded && request->policy->abstain_on_incomplete_telemetry) {
+        cq0d_finalize_result(
+            out_result,
+            CQ0D_ACTION_ABSTAIN,
+            CQ0D_REASON_ABSTAIN_CAPACITY_OVERFLOW,
+            CQ0D_CERTAINTY_UNCERTAIN_OR_DEGRADED,
+            0U,
+            request->event,
+            ctx);
+        return CQ0D_DECISION_OK;
+    }
+
     if (unsupported_coverage && request->policy->abstain_on_incomplete_telemetry) {
         cq0d_finalize_result(
             out_result,
             CQ0D_ACTION_ABSTAIN,
             CQ0D_REASON_ABSTAIN_UNSUPPORTED_COVERAGE,
+            CQ0D_CERTAINTY_UNCERTAIN_OR_DEGRADED,
+            0U,
+            request->event,
+            ctx);
+        return CQ0D_DECISION_OK;
+    }
+
+    if (abstain_for_replay) {
+        cq0d_finalize_result(
+            out_result,
+            CQ0D_ACTION_ABSTAIN,
+            CQ0D_REASON_ABSTAIN_REPLAY_WINDOW_TRUNCATED,
             CQ0D_CERTAINTY_UNCERTAIN_OR_DEGRADED,
             0U,
             request->event,
@@ -525,7 +607,7 @@ cq0d_decision_status_t cq0d_decision_evaluate(
         return CQ0D_DECISION_OK;
     }
 
-    /* Layer 2: Deterministic Behavioral State Evaluation (no model weights in Stage B1.1). */
+    /* Layer 2: Deterministic Behavioral State Evaluation (no model weights in Stage B1.1.1). */
     behavior_eval = cq0d_eval_behavioral_state(
         request->event,
         ctx,

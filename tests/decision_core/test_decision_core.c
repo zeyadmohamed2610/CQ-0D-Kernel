@@ -100,6 +100,7 @@ static cq0d_hard_policy_t make_default_policy(uint64_t policy_generation)
     memset(&pol, 0, sizeof(pol));
     pol.struct_size = (uint32_t)sizeof(pol);
     pol.taint_mode = CQ0D_TAINT_MODE_HYBRID_FLOOR_STICKY;
+    pol.replay_truncation_policy = CQ0D_REPLAY_POLICY_SEQUENCE_BOUNDED_AFTER_WINDOW;
     pol.policy_generation = policy_generation;
     pol.read_exfil_window_ns = 5000000000ULL;
     pol.max_process_idle_ns = 0ULL;
@@ -111,6 +112,16 @@ static cq0d_hard_policy_t make_default_policy(uint64_t policy_generation)
     pol.abstain_on_expired_taint = true;
     pol.abstain_on_replay_truncation = false;
     return pol;
+}
+
+static int prime_prod_sensors(cq0d_context_store_t *store, uint64_t session_id, uint64_t ts_ns)
+{
+    ASSERT_EQ_U64(cq0d_context_record_agent_heartbeat(store, session_id, ts_ns), CQ0D_CTX_OK);
+    ASSERT_EQ_U64(cq0d_context_record_collector_heartbeat(store, CQ0D_SOURCE_PROCESS_NOTIFY, session_id, ts_ns), CQ0D_CTX_OK);
+    ASSERT_EQ_U64(cq0d_context_record_collector_heartbeat(store, CQ0D_SOURCE_IMAGE_NOTIFY, session_id, ts_ns), CQ0D_CTX_OK);
+    ASSERT_EQ_U64(cq0d_context_record_collector_heartbeat(store, CQ0D_SOURCE_FILE_MINIFILTER, session_id, ts_ns), CQ0D_CTX_OK);
+    ASSERT_EQ_U64(cq0d_context_record_collector_heartbeat(store, CQ0D_SOURCE_NETWORK_WFP_ALE, session_id, ts_ns), CQ0D_CTX_OK);
+    return 0;
 }
 
 static cq0d_decision_request_t make_request(
@@ -323,6 +334,7 @@ static int test_pid_reuse_isolation_and_exit_cleanup(void)
 
     seq_tracker_init(&seq);
     ASSERT_EQ_U64(cq0d_context_store_init(&store, 1ULL, 10000000ULL), CQ0D_CTX_OK);
+    ASSERT_EQ_U64(prime_prod_sensors(&store, 1ULL, 10000ULL), 0);
 
     ev = make_prod_event(1ULL, 1ULL, seq_next(&seq, CQ0D_SOURCE_PROCESS_NOTIFY), 10000ULL,
         CQ0D_EVENT_PROCESS_CREATE, CQ0D_SOURCE_PROCESS_NOTIFY, proc_a);
@@ -337,11 +349,11 @@ static int test_pid_reuse_isolation_and_exit_cleanup(void)
     ev.evidence_flags |= CQ0D_EVIDENCE_READ_BYTES_VERIFIED;
     ASSERT_EQ_U64(cq0d_context_ingest_event(&store, &ev, 1ULL, NULL), CQ0D_CTX_OK);
 
-    ev = make_prod_event(1ULL, 3ULL, seq.next_seq[CQ0D_SOURCE_PROCESS_NOTIFY], 12000ULL,
+    ev = make_prod_event(1ULL, 3ULL, seq_next(&seq, CQ0D_SOURCE_PROCESS_NOTIFY), 12000ULL,
         CQ0D_EVENT_PROCESS_CREATE, CQ0D_SOURCE_PROCESS_NOTIFY, proc_b);
     ASSERT_EQ_U64(cq0d_context_ingest_event(&store, &ev, 1ULL, NULL), CQ0D_CTX_ERR_PID_REUSE_CONFLICT);
 
-    ev = make_prod_event(1ULL, 4ULL, seq.next_seq[CQ0D_SOURCE_NETWORK_WFP_ALE], 12500ULL,
+    ev = make_prod_event(1ULL, 4ULL, seq_next(&seq, CQ0D_SOURCE_NETWORK_WFP_ALE), 12500ULL,
         CQ0D_EVENT_CONNECTION_ATTEMPT, CQ0D_SOURCE_NETWORK_WFP_ALE, proc_b);
     ev.network.metadata_presence = CQ0D_PRESENCE_PRESENT;
     ev.network.ip_version = 4U;
@@ -357,7 +369,7 @@ static int test_pid_reuse_isolation_and_exit_cleanup(void)
     ASSERT_EQ_U64(store.active_count, 0U);
     ASSERT_TRUE(cq0d_context_find_by_lifetime(&store, &proc_a) == NULL);
 
-    ev = make_prod_event(1ULL, 6ULL, seq.next_seq[CQ0D_SOURCE_PROCESS_NOTIFY], 14000ULL,
+    ev = make_prod_event(1ULL, 6ULL, seq_next(&seq, CQ0D_SOURCE_PROCESS_NOTIFY), 14000ULL,
         CQ0D_EVENT_PROCESS_EXIT, CQ0D_SOURCE_PROCESS_NOTIFY, proc_a);
     ASSERT_EQ_U64(cq0d_context_ingest_event(&store, &ev, 1ULL, NULL), CQ0D_CTX_ERR_ALREADY_EXITED);
 
@@ -385,6 +397,7 @@ static int test_missing_stale_and_incomplete_abstain(void)
     cq0d_decision_result_t res;
 
     ASSERT_EQ_U64(cq0d_context_store_init(&store, 1ULL, 1000ULL), CQ0D_CTX_OK);
+    ASSERT_EQ_U64(prime_prod_sensors(&store, 1ULL, 20000ULL), 0);
     ev = make_prod_event(1ULL, 1ULL, 1ULL, 20000ULL, CQ0D_EVENT_PROCESS_CREATE, CQ0D_SOURCE_PROCESS_NOTIFY, proc);
     ASSERT_EQ_U64(cq0d_context_ingest_event(&store, &ev, 1ULL, NULL), CQ0D_CTX_OK);
 
@@ -407,7 +420,7 @@ static int test_missing_stale_and_incomplete_abstain(void)
     req = make_request(CQ0D_MODE_SHADOW, CQ0D_PROFILE_PRODUCTION, 1ULL, 22000ULL, &ev, &store, &pol);
     ASSERT_EQ_U64(cq0d_decision_evaluate(&req, &res), CQ0D_DECISION_OK);
     ASSERT_EQ_U64(res.action, CQ0D_ACTION_ABSTAIN);
-    ASSERT_EQ_U64(res.reason_code, CQ0D_REASON_ABSTAIN_STALE_COLLECTOR);
+    ASSERT_EQ_U64(res.reason_code, CQ0D_REASON_ABSTAIN_STALE_AGENT);
     ASSERT_EQ_U64(res.collector_freshness, CQ0D_FRESHNESS_STALE);
 
     /* Telemetry gap flag with fresh context -> ABSTAIN */
@@ -441,6 +454,7 @@ static int test_open_vs_read_and_attempt_vs_authorized(void)
 
     seq_tracker_init(&seq);
     ASSERT_EQ_U64(cq0d_context_store_init(&store, 1ULL, 10000000000ULL), CQ0D_CTX_OK);
+    ASSERT_EQ_U64(prime_prod_sensors(&store, 1ULL, 30000ULL), 0);
 
     ev = make_prod_event(1ULL, 100ULL, seq_next(&seq, CQ0D_SOURCE_PROCESS_NOTIFY), 30000ULL,
         CQ0D_EVENT_PROCESS_CREATE, CQ0D_SOURCE_PROCESS_NOTIFY, proc);
@@ -567,7 +581,7 @@ static int test_capacity_exhaustion_and_no_silent_eviction(void)
     ASSERT_EQ_U64(store.active_count, CQ0D_MAX_PROCESS_CONTEXTS);
 
     extra_proc = make_proc_id(9999U, 0x99999ULL, 999ULL, 9000ULL);
-    ev = make_prod_event(1ULL, 500ULL, seq.next_seq[CQ0D_SOURCE_PROCESS_NOTIFY], 9000ULL,
+    ev = make_prod_event(1ULL, 500ULL, seq_next(&seq, CQ0D_SOURCE_PROCESS_NOTIFY), 9000ULL,
         CQ0D_EVENT_PROCESS_CREATE, CQ0D_SOURCE_PROCESS_NOTIFY, extra_proc);
     ASSERT_EQ_U64(cq0d_context_ingest_event(&store, &ev, 1ULL, NULL), CQ0D_CTX_ERR_CAPACITY_EXHAUSTED);
     ASSERT_EQ_U64(store.overflow_rejections, 1U);
@@ -599,6 +613,7 @@ static int test_policy_mismatch_invalid_inputs_and_boundaries(void)
 
     seq_tracker_init(&seq);
     ASSERT_EQ_U64(cq0d_context_store_init(&store, 2ULL, 10000ULL), CQ0D_CTX_OK);
+    ASSERT_EQ_U64(prime_prod_sensors(&store, 1ULL, 40000ULL), 0);
     ev = make_prod_event(1ULL, 1ULL, seq_next(&seq, CQ0D_SOURCE_PROCESS_NOTIFY), 40000ULL,
         CQ0D_EVENT_PROCESS_CREATE, CQ0D_SOURCE_PROCESS_NOTIFY, proc);
     ASSERT_EQ_U64(cq0d_context_ingest_event(&store, &ev, 99ULL, NULL), CQ0D_CTX_ERR_POLICY_GENERATION_MISMATCH);
@@ -618,7 +633,7 @@ static int test_policy_mismatch_invalid_inputs_and_boundaries(void)
     ASSERT_EQ_U64(res.reason_code, CQ0D_REASON_ABSTAIN_CORRUPT_OR_INVALID_INPUT);
 
     store.slots[0].protected_open_count = UINT32_MAX;
-    ev = make_prod_event(1ULL, 2ULL, seq.next_seq[CQ0D_SOURCE_FILE_MINIFILTER], 41000ULL,
+    ev = make_prod_event(1ULL, 2ULL, seq_next(&seq, CQ0D_SOURCE_FILE_MINIFILTER), 41000ULL,
         CQ0D_EVENT_RESOURCE_OPEN, CQ0D_SOURCE_FILE_MINIFILTER, proc);
     ev.resource.metadata_presence = CQ0D_PRESENCE_PRESENT;
     ev.resource.file_id = 333ULL;
@@ -669,6 +684,7 @@ static int run_reference_sequence(cq0d_decision_result_t *out_res)
 
     seq_tracker_init(&seq);
     ASSERT_EQ_U64(cq0d_context_store_init(&store, 7ULL, 10000000ULL), CQ0D_CTX_OK);
+    ASSERT_EQ_U64(prime_prod_sensors(&store, 1ULL, 50000ULL), 0);
 
     ev = make_prod_event(1ULL, 10ULL, seq_next(&seq, CQ0D_SOURCE_PROCESS_NOTIFY), 50000ULL,
         CQ0D_EVENT_PROCESS_CREATE, CQ0D_SOURCE_PROCESS_NOTIFY, proc);
@@ -775,6 +791,7 @@ static int test_event_identity_and_replay_protection(void)
     ASSERT_TRUE(store.replay_window_evictions > 0ULL);
 
     /* Policy configured to abstain on replay truncation fails safe to ABSTAIN */
+    ASSERT_EQ_U64(prime_prod_sensors(&store, 1ULL, 3000ULL), 0);
     pol.abstain_on_replay_truncation = true;
     ev = make_prod_event(1ULL, 5000ULL, seq_next(&seq, CQ0D_SOURCE_NETWORK_WFP_ALE), 3000ULL,
         CQ0D_EVENT_CONNECTION_ATTEMPT, CQ0D_SOURCE_NETWORK_WFP_ALE, proc);
@@ -786,7 +803,7 @@ static int test_event_identity_and_replay_protection(void)
     req = make_request(CQ0D_MODE_AUDIT_ONLY, CQ0D_PROFILE_PRODUCTION, 1ULL, 3000ULL, &ev, &store, &pol);
     ASSERT_EQ_U64(cq0d_decision_evaluate(&req, &res), CQ0D_DECISION_OK);
     ASSERT_EQ_U64(res.action, CQ0D_ACTION_ABSTAIN);
-    ASSERT_EQ_U64(res.reason_code, CQ0D_REASON_ABSTAIN_INCOMPLETE_TELEMETRY);
+    ASSERT_EQ_U64(res.reason_code, CQ0D_REASON_ABSTAIN_REPLAY_WINDOW_TRUNCATED);
     return 0;
 }
 
@@ -801,6 +818,7 @@ static int test_sequence_gaps_concurrent_sources_and_session_restart(void)
     const cq0d_process_context_t *ctx;
 
     ASSERT_EQ_U64(cq0d_context_store_init(&store, 1ULL, 1000000ULL), CQ0D_CTX_OK);
+    ASSERT_EQ_U64(prime_prod_sensors(&store, 10ULL, 10000ULL), 0);
 
     /* Concurrent source seq=1 across Process + Image + File + Network -> no false out-of-order or gaps */
     ev = make_prod_event(10ULL, 1ULL, 1ULL, 10000ULL, CQ0D_EVENT_PROCESS_CREATE, CQ0D_SOURCE_PROCESS_NOTIFY, proc);
@@ -881,6 +899,7 @@ static int test_taint_policy_modes_and_expiration_boundaries(void)
 
     seq_tracker_init(&seq);
     ASSERT_EQ_U64(cq0d_context_store_init(&store, 1ULL, 1000000000ULL), CQ0D_CTX_OK);
+    ASSERT_EQ_U64(prime_prod_sensors(&store, 1ULL, 10000ULL), 0);
 
     /* Unsigned process reads PROTECTED_SECRET at ts=11000 */
     ev = make_prod_event(1ULL, 1ULL, seq_next(&seq, CQ0D_SOURCE_PROCESS_NOTIFY), 10000ULL,
@@ -960,6 +979,7 @@ static int test_synthetic_event_isolation(void)
     ASSERT_EQ_U64(cq0d_context_store_init(&prod_store, 1ULL, 1000000ULL), CQ0D_CTX_OK);
     ASSERT_EQ_U64(cq0d_context_store_init_with_profile(
         &test_store, CQ0D_PROFILE_SYNTHETIC_TEST, 1ULL, 1000000ULL, 0ULL), CQ0D_CTX_OK);
+    ASSERT_EQ_U64(cq0d_context_record_collector_heartbeat(&test_store, CQ0D_SOURCE_PROCESS_NOTIFY, 1ULL, 10000ULL), CQ0D_CTX_OK);
 
     /* Synthetic harness + fixture bit MUST be rejected by production validation & store */
     syn_ev = make_prod_event(1ULL, 1ULL, 1ULL, 10000ULL,
@@ -1070,6 +1090,7 @@ static int test_evidence_retention_and_taint_provenance(void)
 
     seq_tracker_init(&seq);
     ASSERT_EQ_U64(cq0d_context_store_init(&store, 1ULL, 10000000ULL), CQ0D_CTX_OK);
+    ASSERT_EQ_U64(prime_prod_sensors(&store, 1ULL, 10000ULL), 0);
 
     ev = make_prod_event(1ULL, 1ULL, seq_next(&seq, CQ0D_SOURCE_PROCESS_NOTIFY), 10000ULL,
         CQ0D_EVENT_PROCESS_CREATE, CQ0D_SOURCE_PROCESS_NOTIFY, proc);
@@ -1198,6 +1219,7 @@ static int test_decision_vs_enforcement_semantics(void)
     cq0d_decision_result_t res;
 
     ASSERT_EQ_U64(cq0d_context_store_init(&store, 1ULL, 1000000ULL), CQ0D_CTX_OK);
+    ASSERT_EQ_U64(prime_prod_sensors(&store, 1ULL, 10000ULL), 0);
     ev = make_prod_event(1ULL, 1ULL, 1ULL, 10000ULL, CQ0D_EVENT_PROCESS_CREATE, CQ0D_SOURCE_PROCESS_NOTIFY, proc);
     ASSERT_EQ_U64(cq0d_context_ingest_event(&store, &ev, 1ULL, NULL), CQ0D_CTX_OK);
 
@@ -1288,6 +1310,430 @@ static int test_deterministic_mutation_fuzz_corpus(void)
     return 0;
 }
 
+static int test_recoverable_stream_degradation_and_false_recovery_prevention(void)
+{
+    cq0d_context_store_t store;
+    cq0d_hard_policy_t pol = make_default_policy(1ULL);
+    cq0d_process_lifetime_id_t proc_old = make_proc_id(9101U, 0xA101ULL, 1ULL, 1000ULL);
+    cq0d_process_lifetime_id_t proc_new = make_proc_id(9102U, 0xA102ULL, 2ULL, 5000ULL);
+    cq0d_event_t ev;
+    cq0d_decision_request_t req;
+    cq0d_decision_result_t res;
+    const cq0d_process_context_t *ctx_old;
+    const cq0d_process_context_t *ctx_new;
+    uint32_t i;
+
+    ASSERT_EQ_U64(cq0d_context_store_init(&store, 1ULL, 1000000ULL), CQ0D_CTX_OK);
+    ASSERT_EQ_U64(prime_prod_sensors(&store, 1ULL, 1000ULL), 0);
+
+    ev = make_prod_event(1ULL, 1ULL, 1ULL, 1000ULL, CQ0D_EVENT_PROCESS_CREATE, CQ0D_SOURCE_PROCESS_NOTIFY, proc_old);
+    ASSERT_EQ_U64(cq0d_context_ingest_event(&store, &ev, 1ULL, NULL), CQ0D_CTX_OK);
+
+    ev = make_prod_event(1ULL, 1ULL, 1ULL, 1100ULL, CQ0D_EVENT_RESOURCE_OPEN, CQ0D_SOURCE_FILE_MINIFILTER, proc_old);
+    ev.resource.metadata_presence = CQ0D_PRESENCE_PRESENT;
+    ev.resource.file_id = 101ULL;
+    ev.resource.resource_class = CQ0D_RESOURCE_DEVELOPER_WORKSPACE;
+    ASSERT_EQ_U64(cq0d_context_ingest_event(&store, &ev, 1ULL, NULL), CQ0D_CTX_OK);
+
+    /* Sequence jump (1 -> 5) degrades FILE_MINIFILTER and taints proc_old */
+    ev = make_prod_event(1ULL, 2ULL, 5ULL, 1200ULL, CQ0D_EVENT_RESOURCE_OPEN, CQ0D_SOURCE_FILE_MINIFILTER, proc_old);
+    ev.resource.metadata_presence = CQ0D_PRESENCE_PRESENT;
+    ev.resource.file_id = 102ULL;
+    ev.resource.resource_class = CQ0D_RESOURCE_DEVELOPER_WORKSPACE;
+    ASSERT_EQ_U64(cq0d_context_ingest_event(&store, &ev, 1ULL, NULL), CQ0D_CTX_OK);
+
+    ASSERT_EQ_U64(store.source_streams[CQ0D_SOURCE_FILE_MINIFILTER].health_state, CQ0D_STREAM_DEGRADED_GAP);
+    ASSERT_TRUE(store.stream_telemetry_incomplete);
+
+    /* One contiguous event WITHOUT explicit recovery checkpoint must NOT heal degradation */
+    ev = make_prod_event(1ULL, 3ULL, 6ULL, 1300ULL, CQ0D_EVENT_RESOURCE_OPEN, CQ0D_SOURCE_FILE_MINIFILTER, proc_old);
+    ev.resource.metadata_presence = CQ0D_PRESENCE_PRESENT;
+    ev.resource.file_id = 103ULL;
+    ev.resource.resource_class = CQ0D_RESOURCE_DEVELOPER_WORKSPACE;
+    ASSERT_EQ_U64(cq0d_context_ingest_event(&store, &ev, 1ULL, NULL), CQ0D_CTX_OK);
+    ASSERT_EQ_U64(store.source_streams[CQ0D_SOURCE_FILE_MINIFILTER].health_state, CQ0D_STREAM_DEGRADED_GAP);
+    ASSERT_TRUE(store.stream_telemetry_incomplete);
+
+    /* Explicit recovery checkpoint begins RECOVERING (epoch=1) */
+    ASSERT_EQ_U64(cq0d_context_begin_source_recovery(&store, CQ0D_SOURCE_FILE_MINIFILTER, 1ULL, 1ULL, 1350ULL), CQ0D_CTX_OK);
+    ASSERT_EQ_U64(store.source_streams[CQ0D_SOURCE_FILE_MINIFILTER].health_state, CQ0D_STREAM_RECOVERING);
+    ASSERT_TRUE(store.stream_telemetry_incomplete);
+
+    /* Feed threshold-1 contiguous events -> still RECOVERING (cannot prematurely heal) */
+    for (i = 0U; i < (CQ0D_DEFAULT_RECOVERY_THRESHOLD - 1U); ++i) {
+        ev = make_prod_event(1ULL, 10ULL + i, 7ULL + i, 1400ULL + i, CQ0D_EVENT_RESOURCE_OPEN, CQ0D_SOURCE_FILE_MINIFILTER, proc_old);
+        ev.resource.metadata_presence = CQ0D_PRESENCE_PRESENT;
+        ev.resource.file_id = 200ULL + i;
+        ev.resource.resource_class = CQ0D_RESOURCE_DEVELOPER_WORKSPACE;
+        ASSERT_EQ_U64(cq0d_context_ingest_event(&store, &ev, 1ULL, NULL), CQ0D_CTX_OK);
+        ASSERT_EQ_U64(store.source_streams[CQ0D_SOURCE_FILE_MINIFILTER].health_state, CQ0D_STREAM_RECOVERING);
+        ASSERT_TRUE(store.stream_telemetry_incomplete);
+    }
+
+    /* Final contiguous clean event completes threshold -> HEALTHY, preserving historical gaps */
+    ev = make_prod_event(1ULL, 99ULL, 7ULL + (CQ0D_DEFAULT_RECOVERY_THRESHOLD - 1U), 2000ULL,
+        CQ0D_EVENT_RESOURCE_OPEN, CQ0D_SOURCE_FILE_MINIFILTER, proc_old);
+    ev.resource.metadata_presence = CQ0D_PRESENCE_PRESENT;
+    ev.resource.file_id = 300ULL;
+    ev.resource.resource_class = CQ0D_RESOURCE_DEVELOPER_WORKSPACE;
+    ASSERT_EQ_U64(cq0d_context_ingest_event(&store, &ev, 1ULL, NULL), CQ0D_CTX_OK);
+
+    ASSERT_EQ_U64(store.source_streams[CQ0D_SOURCE_FILE_MINIFILTER].health_state, CQ0D_STREAM_HEALTHY);
+    ASSERT_TRUE(!store.stream_telemetry_incomplete);
+    ASSERT_TRUE(store.source_streams[CQ0D_SOURCE_FILE_MINIFILTER].historical_gap_recorded);
+    ASSERT_EQ_U64(store.source_streams[CQ0D_SOURCE_FILE_MINIFILTER].historical_gap_events, 1ULL);
+    ASSERT_EQ_U64(store.source_streams[CQ0D_SOURCE_FILE_MINIFILTER].missed_seq_count, 3ULL);
+    ASSERT_EQ_U64(store.total_missed_sequences, 3ULL);
+
+    /* Old contaminated process NEVER silently becomes clean */
+    ctx_old = cq0d_context_find_by_lifetime(&store, &proc_old);
+    ASSERT_TRUE((ctx_old != NULL) && ctx_old->telemetry_incomplete);
+
+    ev = make_prod_event(1ULL, 100ULL, 1ULL, 5100ULL, CQ0D_EVENT_CONNECTION_ATTEMPT, CQ0D_SOURCE_NETWORK_WFP_ALE, proc_old);
+    ev.network.metadata_presence = CQ0D_PRESENCE_PRESENT;
+    ev.network.ip_version = 4U;
+    ev.network.remote_port = 443U;
+    ev.network.dest_class = CQ0D_DEST_UNAPPROVED_EXTERNAL;
+    ev.evidence_flags |= CQ0D_EVIDENCE_NET_TUPLE_VALID;
+    req = make_request(CQ0D_MODE_AUDIT_ONLY, CQ0D_PROFILE_PRODUCTION, 1ULL, 5100ULL, &ev, &store, &pol);
+    ASSERT_EQ_U64(cq0d_decision_evaluate(&req, &res), CQ0D_DECISION_OK);
+    ASSERT_EQ_U64(res.action, CQ0D_ACTION_ABSTAIN);
+    ASSERT_EQ_U64(res.reason_code, CQ0D_REASON_ABSTAIN_INCOMPLETE_TELEMETRY);
+
+    /* New process created AFTER legitimate stream recovery starts clean -> ALLOW */
+    ev = make_prod_event(1ULL, 2ULL, 2ULL, 5000ULL, CQ0D_EVENT_PROCESS_CREATE, CQ0D_SOURCE_PROCESS_NOTIFY, proc_new);
+    ASSERT_EQ_U64(cq0d_context_ingest_event(&store, &ev, 1ULL, NULL), CQ0D_CTX_OK);
+    ctx_new = cq0d_context_find_by_lifetime(&store, &proc_new);
+    ASSERT_TRUE((ctx_new != NULL) && !ctx_new->telemetry_incomplete);
+
+    ev = make_prod_event(1ULL, 101ULL, 1ULL, 5200ULL, CQ0D_EVENT_CONNECTION_ATTEMPT, CQ0D_SOURCE_NETWORK_WFP_ALE, proc_new);
+    ev.network.metadata_presence = CQ0D_PRESENCE_PRESENT;
+    ev.network.ip_version = 4U;
+    ev.network.remote_port = 443U;
+    ev.network.dest_class = CQ0D_DEST_UNAPPROVED_EXTERNAL;
+    ev.evidence_flags |= CQ0D_EVIDENCE_NET_TUPLE_VALID;
+    req = make_request(CQ0D_MODE_AUDIT_ONLY, CQ0D_PROFILE_PRODUCTION, 1ULL, 5200ULL, &ev, &store, &pol);
+    ASSERT_EQ_U64(cq0d_decision_evaluate(&req, &res), CQ0D_DECISION_OK);
+    ASSERT_EQ_U64(res.action, CQ0D_ACTION_ALLOW);
+    return 0;
+}
+
+static int test_two_stage_ingest_receipt_vs_context_failures(void)
+{
+    cq0d_context_store_t store;
+    seq_tracker_t seq;
+    cq0d_ingest_receipt_t rcpt;
+    cq0d_process_lifetime_id_t proc = make_proc_id(9201U, 0xB201ULL, 1ULL, 1000ULL);
+    cq0d_process_lifetime_id_t missing_proc = make_proc_id(9202U, 0xB202ULL, 2ULL, 1100ULL);
+    cq0d_process_lifetime_id_t dead_proc = make_proc_id(9203U, 0xB203ULL, 3ULL, 1200ULL);
+    cq0d_process_lifetime_id_t reuse_proc = make_proc_id(9201U, 0xB299ULL, 4ULL, 1300ULL);
+    cq0d_event_t ev;
+
+    seq_tracker_init(&seq);
+    ASSERT_EQ_U64(cq0d_context_store_init(&store, 1ULL, 1000000ULL), CQ0D_CTX_OK);
+
+    ev = make_prod_event(1ULL, 1ULL, seq_next(&seq, CQ0D_SOURCE_PROCESS_NOTIFY), 1000ULL,
+        CQ0D_EVENT_PROCESS_CREATE, CQ0D_SOURCE_PROCESS_NOTIFY, proc);
+    ASSERT_EQ_U64(cq0d_context_ingest_event_ex(&store, &ev, 1ULL, &rcpt, NULL), CQ0D_CTX_OK);
+    ASSERT_TRUE(rcpt.syntax_valid && rcpt.sequence_accepted && rcpt.replay_recorded && rcpt.context_updated);
+
+    /* 1. NOT_FOUND advances Stage 1 sequence/replay despite Stage 2 failure */
+    ev = make_prod_event(1ULL, 1ULL, seq_next(&seq, CQ0D_SOURCE_FILE_MINIFILTER), 1100ULL,
+        CQ0D_EVENT_RESOURCE_OPEN, CQ0D_SOURCE_FILE_MINIFILTER, missing_proc);
+    ev.resource.metadata_presence = CQ0D_PRESENCE_PRESENT;
+    ev.resource.file_id = 50ULL;
+    ev.resource.resource_class = CQ0D_RESOURCE_PROTECTED_SECRET;
+    ASSERT_EQ_U64(cq0d_context_ingest_event_ex(&store, &ev, 1ULL, &rcpt, NULL), CQ0D_CTX_ERR_NOT_FOUND);
+    ASSERT_TRUE(rcpt.syntax_valid && rcpt.sequence_accepted && rcpt.replay_recorded && !rcpt.context_updated);
+    ASSERT_EQ_U64(rcpt.context_status, CQ0D_CTX_ERR_NOT_FOUND);
+
+    /* Replaying event_id=1 even with new seq is blocked at Stage 1 */
+    ev.monotonic_seq = seq.next_seq[CQ0D_SOURCE_FILE_MINIFILTER];
+    ASSERT_EQ_U64(cq0d_context_ingest_event_ex(&store, &ev, 1ULL, &rcpt, NULL), CQ0D_CTX_ERR_DUPLICATE_EVENT);
+    ASSERT_TRUE(!rcpt.sequence_accepted);
+
+    /* Next contiguous seq=2 on FILE_MINIFILTER causes ZERO false sequence_gap_events */
+    ev = make_prod_event(1ULL, 2ULL, seq_next(&seq, CQ0D_SOURCE_FILE_MINIFILTER), 1200ULL,
+        CQ0D_EVENT_RESOURCE_OPEN, CQ0D_SOURCE_FILE_MINIFILTER, proc);
+    ev.resource.metadata_presence = CQ0D_PRESENCE_PRESENT;
+    ev.resource.file_id = 51ULL;
+    ev.resource.resource_class = CQ0D_RESOURCE_PROTECTED_SECRET;
+    ASSERT_EQ_U64(cq0d_context_ingest_event_ex(&store, &ev, 1ULL, &rcpt, NULL), CQ0D_CTX_OK);
+    ASSERT_EQ_U64(store.sequence_gap_events, 0U);
+    ASSERT_EQ_U64(store.total_missed_sequences, 0ULL);
+
+    /* 2. ALREADY_EXITED advances Stage 1 sequence cleanly */
+    ev = make_prod_event(1ULL, 2ULL, seq_next(&seq, CQ0D_SOURCE_PROCESS_NOTIFY), 1300ULL,
+        CQ0D_EVENT_PROCESS_CREATE, CQ0D_SOURCE_PROCESS_NOTIFY, dead_proc);
+    ASSERT_EQ_U64(cq0d_context_ingest_event(&store, &ev, 1ULL, NULL), CQ0D_CTX_OK);
+    ev = make_prod_event(1ULL, 3ULL, seq_next(&seq, CQ0D_SOURCE_PROCESS_NOTIFY), 1400ULL,
+        CQ0D_EVENT_PROCESS_EXIT, CQ0D_SOURCE_PROCESS_NOTIFY, dead_proc);
+    ASSERT_EQ_U64(cq0d_context_ingest_event(&store, &ev, 1ULL, NULL), CQ0D_CTX_OK);
+
+    ev = make_prod_event(1ULL, 3ULL, seq_next(&seq, CQ0D_SOURCE_FILE_MINIFILTER), 1500ULL,
+        CQ0D_EVENT_RESOURCE_OPEN, CQ0D_SOURCE_FILE_MINIFILTER, dead_proc);
+    ev.resource.metadata_presence = CQ0D_PRESENCE_PRESENT;
+    ev.resource.file_id = 52ULL;
+    ev.resource.resource_class = CQ0D_RESOURCE_PROTECTED_SECRET;
+    ASSERT_EQ_U64(cq0d_context_ingest_event_ex(&store, &ev, 1ULL, &rcpt, NULL), CQ0D_CTX_ERR_ALREADY_EXITED);
+    ASSERT_TRUE(rcpt.sequence_accepted && rcpt.replay_recorded && !rcpt.context_updated);
+
+    /* 3. PID_REUSE_CONFLICT advances Stage 1 cleanly */
+    ev = make_prod_event(1ULL, 4ULL, seq_next(&seq, CQ0D_SOURCE_FILE_MINIFILTER), 1600ULL,
+        CQ0D_EVENT_RESOURCE_OPEN, CQ0D_SOURCE_FILE_MINIFILTER, reuse_proc);
+    ev.resource.metadata_presence = CQ0D_PRESENCE_PRESENT;
+    ev.resource.file_id = 53ULL;
+    ev.resource.resource_class = CQ0D_RESOURCE_PROTECTED_SECRET;
+    ASSERT_EQ_U64(cq0d_context_ingest_event_ex(&store, &ev, 1ULL, &rcpt, NULL), CQ0D_CTX_ERR_PID_REUSE_CONFLICT);
+    ASSERT_TRUE(rcpt.sequence_accepted && !rcpt.context_updated);
+
+    /* 4. COUNTER_OVERFLOW advances Stage 1 cleanly without losing seq 5 */
+    store.slots[0].protected_open_count = UINT32_MAX;
+    ev = make_prod_event(1ULL, 5ULL, seq_next(&seq, CQ0D_SOURCE_FILE_MINIFILTER), 1700ULL,
+        CQ0D_EVENT_RESOURCE_OPEN, CQ0D_SOURCE_FILE_MINIFILTER, proc);
+    ev.resource.metadata_presence = CQ0D_PRESENCE_PRESENT;
+    ev.resource.file_id = 54ULL;
+    ev.resource.resource_class = CQ0D_RESOURCE_PROTECTED_SECRET;
+    ASSERT_EQ_U64(cq0d_context_ingest_event_ex(&store, &ev, 1ULL, &rcpt, NULL), CQ0D_CTX_ERR_COUNTER_OVERFLOW);
+    ASSERT_TRUE(rcpt.sequence_accepted && rcpt.replay_recorded && !rcpt.context_updated);
+    ASSERT_EQ_U64(store.slots[0].protected_open_count, UINT32_MAX);
+
+    /* Next valid event at seq 6 still sees ZERO false source sequence gaps */
+    store.slots[0].protected_open_count = 0U;
+    ev = make_prod_event(1ULL, 6ULL, seq_next(&seq, CQ0D_SOURCE_FILE_MINIFILTER), 1800ULL,
+        CQ0D_EVENT_RESOURCE_OPEN, CQ0D_SOURCE_FILE_MINIFILTER, proc);
+    ev.resource.metadata_presence = CQ0D_PRESENCE_PRESENT;
+    ev.resource.file_id = 55ULL;
+    ev.resource.resource_class = CQ0D_RESOURCE_PROTECTED_SECRET;
+    ASSERT_EQ_U64(cq0d_context_ingest_event_ex(&store, &ev, 1ULL, &rcpt, NULL), CQ0D_CTX_OK);
+    ASSERT_TRUE(rcpt.context_updated);
+    ASSERT_EQ_U64(store.sequence_gap_events, 0U);
+    ASSERT_EQ_U64(store.context_mutation_failures, 4U);
+    return 0;
+}
+
+static int test_capacity_exhaustion_degradation_and_recovery(void)
+{
+    cq0d_context_store_t store;
+    seq_tracker_t seq;
+    cq0d_hard_policy_t pol = make_default_policy(1ULL);
+    cq0d_process_lifetime_id_t first_proc = make_proc_id(5000U, 0x50000ULL, 1ULL, 1000ULL);
+    cq0d_process_lifetime_id_t second_proc = make_proc_id(5001U, 0x50001ULL, 2ULL, 1001ULL);
+    cq0d_process_lifetime_id_t overflow_proc = make_proc_id(9901U, 0x99901ULL, 999ULL, 5000ULL);
+    cq0d_process_lifetime_id_t post_proc = make_proc_id(9902U, 0x99902ULL, 1000ULL, 7000ULL);
+    cq0d_ingest_receipt_t rcpt;
+    cq0d_event_t ev;
+    cq0d_decision_request_t req;
+    cq0d_decision_result_t res;
+    const cq0d_process_context_t *ctx_second;
+    const cq0d_process_context_t *ctx_post;
+    uint32_t i;
+
+    seq_tracker_init(&seq);
+    ASSERT_EQ_U64(cq0d_context_store_init(&store, 1ULL, 1000000ULL), CQ0D_CTX_OK);
+    ASSERT_EQ_U64(prime_prod_sensors(&store, 1ULL, 1000ULL), 0);
+
+    for (i = 0U; i < CQ0D_MAX_PROCESS_CONTEXTS; ++i) {
+        cq0d_process_lifetime_id_t p = make_proc_id(5000U + i, 0x50000ULL + i, 1ULL + i, 1000ULL + i);
+        ev = make_prod_event(1ULL, 1ULL + i, seq_next(&seq, CQ0D_SOURCE_PROCESS_NOTIFY), 1000ULL + i,
+            CQ0D_EVENT_PROCESS_CREATE, CQ0D_SOURCE_PROCESS_NOTIFY, p);
+        ASSERT_EQ_U64(cq0d_context_ingest_event(&store, &ev, 1ULL, NULL), CQ0D_CTX_OK);
+    }
+
+    /* 65th process fails CAPACITY_EXHAUSTED: Stage 1 recorded, capacity_degraded set */
+    ev = make_prod_event(1ULL, 500ULL, seq_next(&seq, CQ0D_SOURCE_PROCESS_NOTIFY), 5000ULL,
+        CQ0D_EVENT_PROCESS_CREATE, CQ0D_SOURCE_PROCESS_NOTIFY, overflow_proc);
+    ASSERT_EQ_U64(cq0d_context_ingest_event_ex(&store, &ev, 1ULL, &rcpt, NULL), CQ0D_CTX_ERR_CAPACITY_EXHAUSTED);
+    ASSERT_TRUE(rcpt.sequence_accepted && rcpt.replay_recorded && !rcpt.context_updated);
+    ASSERT_TRUE(store.capacity_degraded);
+    ASSERT_TRUE(cq0d_context_is_lifetime_overflow_rejected(&store, &overflow_proc));
+    ASSERT_EQ_U64(store.sequence_gap_events, 0U);
+
+    /* Decisions for overflowed lifetime or active process during overflow yield ABSTAIN_CAPACITY_OVERFLOW */
+    ev = make_prod_event(1ULL, 501ULL, 1ULL, 5100ULL, CQ0D_EVENT_CONNECTION_ATTEMPT, CQ0D_SOURCE_NETWORK_WFP_ALE, overflow_proc);
+    ev.network.metadata_presence = CQ0D_PRESENCE_PRESENT;
+    ev.network.ip_version = 4U;
+    ev.network.remote_port = 443U;
+    ev.network.dest_class = CQ0D_DEST_UNAPPROVED_EXTERNAL;
+    ev.evidence_flags |= CQ0D_EVIDENCE_NET_TUPLE_VALID;
+    req = make_request(CQ0D_MODE_AUDIT_ONLY, CQ0D_PROFILE_PRODUCTION, 1ULL, 5100ULL, &ev, &store, &pol);
+    ASSERT_EQ_U64(cq0d_decision_evaluate(&req, &res), CQ0D_DECISION_OK);
+    ASSERT_EQ_U64(res.action, CQ0D_ACTION_ABSTAIN);
+    ASSERT_EQ_U64(res.reason_code, CQ0D_REASON_ABSTAIN_CAPACITY_OVERFLOW);
+
+    ev.process_id = second_proc;
+    req = make_request(CQ0D_MODE_AUDIT_ONLY, CQ0D_PROFILE_PRODUCTION, 1ULL, 5100ULL, &ev, &store, &pol);
+    ASSERT_EQ_U64(cq0d_decision_evaluate(&req, &res), CQ0D_DECISION_OK);
+    ASSERT_EQ_U64(res.action, CQ0D_ACTION_ABSTAIN);
+    ASSERT_EQ_U64(res.reason_code, CQ0D_REASON_ABSTAIN_CAPACITY_OVERFLOW);
+
+    /* Free slot #1, but recovery is blocked while overflow_proc is still active/unretired */
+    ev = make_prod_event(1ULL, 502ULL, seq_next(&seq, CQ0D_SOURCE_PROCESS_NOTIFY), 5200ULL,
+        CQ0D_EVENT_PROCESS_EXIT, CQ0D_SOURCE_PROCESS_NOTIFY, first_proc);
+    ASSERT_EQ_U64(cq0d_context_ingest_event(&store, &ev, 1ULL, NULL), CQ0D_CTX_OK);
+    ASSERT_EQ_U64(cq0d_context_recover_capacity(&store, 1ULL), CQ0D_CTX_ERR_RECOVERY_PRECONDITION);
+
+    /* Exit overflow_proc -> NOT_FOUND on process table, retires overflow record cleanly -> recovery succeeds */
+    ev = make_prod_event(1ULL, 503ULL, seq_next(&seq, CQ0D_SOURCE_PROCESS_NOTIFY), 5300ULL,
+        CQ0D_EVENT_PROCESS_EXIT, CQ0D_SOURCE_PROCESS_NOTIFY, overflow_proc);
+    ASSERT_EQ_U64(cq0d_context_ingest_event(&store, &ev, 1ULL, NULL), CQ0D_CTX_ERR_NOT_FOUND);
+    ASSERT_EQ_U64(store.overflow_untracked_events, 1ULL);
+    ASSERT_TRUE(!cq0d_context_is_lifetime_overflow_rejected(&store, &overflow_proc));
+    ASSERT_EQ_U64(cq0d_context_recover_capacity(&store, 1ULL), CQ0D_CTX_OK);
+    ASSERT_TRUE(!store.capacity_degraded);
+
+    /* Old process from overflow interval retains incomplete flag; new process starts clean */
+    ctx_second = cq0d_context_find_by_lifetime(&store, &second_proc);
+    ASSERT_TRUE((ctx_second != NULL) && ctx_second->telemetry_incomplete);
+
+    ev = make_prod_event(1ULL, 504ULL, seq_next(&seq, CQ0D_SOURCE_PROCESS_NOTIFY), 7000ULL,
+        CQ0D_EVENT_PROCESS_CREATE, CQ0D_SOURCE_PROCESS_NOTIFY, post_proc);
+    ASSERT_EQ_U64(cq0d_context_ingest_event(&store, &ev, 1ULL, NULL), CQ0D_CTX_OK);
+    ctx_post = cq0d_context_find_by_lifetime(&store, &post_proc);
+    ASSERT_TRUE((ctx_post != NULL) && !ctx_post->telemetry_incomplete);
+
+    ASSERT_EQ_U64(prime_prod_sensors(&store, 1ULL, 7000ULL), 0);
+    ev = make_prod_event(1ULL, 505ULL, 1ULL, 7100ULL, CQ0D_EVENT_CONNECTION_ATTEMPT, CQ0D_SOURCE_NETWORK_WFP_ALE, post_proc);
+    ev.network.metadata_presence = CQ0D_PRESENCE_PRESENT;
+    ev.network.ip_version = 4U;
+    ev.network.remote_port = 443U;
+    ev.network.dest_class = CQ0D_DEST_UNAPPROVED_EXTERNAL;
+    ev.evidence_flags |= CQ0D_EVIDENCE_NET_TUPLE_VALID;
+    req = make_request(CQ0D_MODE_AUDIT_ONLY, CQ0D_PROFILE_PRODUCTION, 1ULL, 7100ULL, &ev, &store, &pol);
+    ASSERT_EQ_U64(cq0d_decision_evaluate(&req, &res), CQ0D_DECISION_OK);
+    ASSERT_EQ_U64(res.action, CQ0D_ACTION_ALLOW);
+    return 0;
+}
+
+static int test_agent_vs_source_heartbeat_and_startup(void)
+{
+    cq0d_context_store_t store;
+    cq0d_hard_policy_t pol = make_default_policy(1ULL);
+    cq0d_process_lifetime_id_t proc = make_proc_id(9301U, 0xC301ULL, 1ULL, 1000ULL);
+    cq0d_event_t ev;
+    cq0d_decision_request_t req;
+    cq0d_decision_result_t res;
+
+    ASSERT_EQ_U64(cq0d_context_store_init(&store, 1ULL, 1000ULL), CQ0D_CTX_OK);
+
+    /* Startup before any heartbeat: agent and sources report MISSING */
+    ASSERT_EQ_U64(cq0d_context_compute_agent_freshness(&store, 1000ULL), CQ0D_FRESHNESS_MISSING);
+    ASSERT_EQ_U64(cq0d_context_compute_source_freshness(&store, CQ0D_SOURCE_NETWORK_WFP_ALE, 1000ULL), CQ0D_FRESHNESS_MISSING);
+
+    /* Synthetic heartbeat source rejected in production */
+    ASSERT_EQ_U64(cq0d_context_record_collector_heartbeat(&store, CQ0D_SOURCE_SYNTHETIC_HARNESS, 1ULL, 1000ULL), CQ0D_CTX_ERR_SYNTHETIC_REJECTED);
+
+    /* Create process (refreshes agent + PROCESS_NOTIFY at 1000); FILE_MINIFILTER initialized at 1000 */
+    ev = make_prod_event(1ULL, 1ULL, 1ULL, 1000ULL, CQ0D_EVENT_PROCESS_CREATE, CQ0D_SOURCE_PROCESS_NOTIFY, proc);
+    ASSERT_EQ_U64(cq0d_context_ingest_event(&store, &ev, 1ULL, NULL), CQ0D_CTX_OK);
+    ASSERT_EQ_U64(cq0d_context_record_collector_heartbeat(&store, CQ0D_SOURCE_FILE_MINIFILTER, 1ULL, 1000ULL), CQ0D_CTX_OK);
+
+    /* NETWORK_WFP_ALE never initialized yet -> decision fails ABSTAIN_COLLECTOR_NOT_INITIALIZED */
+    ev = make_prod_event(1ULL, 2ULL, 1ULL, 1500ULL, CQ0D_EVENT_CONNECTION_ATTEMPT, CQ0D_SOURCE_NETWORK_WFP_ALE, proc);
+    ev.network.metadata_presence = CQ0D_PRESENCE_PRESENT;
+    ev.network.ip_version = 4U;
+    ev.network.remote_port = 443U;
+    ev.network.dest_class = CQ0D_DEST_UNAPPROVED_EXTERNAL;
+    ev.evidence_flags |= CQ0D_EVIDENCE_NET_TUPLE_VALID;
+    req = make_request(CQ0D_MODE_AUDIT_ONLY, CQ0D_PROFILE_PRODUCTION, 1ULL, 1500ULL, &ev, &store, &pol);
+    ASSERT_EQ_U64(cq0d_decision_evaluate(&req, &res), CQ0D_DECISION_OK);
+    ASSERT_EQ_U64(res.action, CQ0D_ACTION_ABSTAIN);
+    ASSERT_EQ_U64(res.reason_code, CQ0D_REASON_ABSTAIN_COLLECTOR_NOT_INITIALIZED);
+
+    /* Session regression blocked in heartbeat; session 2 resets per-source heartbeats cleanly */
+    ASSERT_EQ_U64(cq0d_context_record_agent_heartbeat(&store, 2ULL, 1500ULL), CQ0D_CTX_OK);
+    ASSERT_EQ_U64(cq0d_context_compute_source_freshness(&store, CQ0D_SOURCE_FILE_MINIFILTER, 1500ULL), CQ0D_FRESHNESS_MISSING);
+    ASSERT_EQ_U64(cq0d_context_record_collector_heartbeat(&store, CQ0D_SOURCE_FILE_MINIFILTER, 1ULL, 1600ULL), CQ0D_CTX_ERR_SESSION_REGRESSION);
+
+    /* Initialize FILE_MINIFILTER in session 2 at 1500, then let ONLY FILE_MINIFILTER stall until 5000 */
+    ASSERT_EQ_U64(cq0d_context_record_collector_heartbeat(&store, CQ0D_SOURCE_FILE_MINIFILTER, 2ULL, 1500ULL), CQ0D_CTX_OK);
+    ASSERT_EQ_U64(cq0d_context_record_agent_heartbeat(&store, 2ULL, 5000ULL), CQ0D_CTX_OK);
+    ASSERT_EQ_U64(cq0d_context_record_collector_heartbeat(&store, CQ0D_SOURCE_NETWORK_WFP_ALE, 2ULL, 5000ULL), CQ0D_CTX_OK);
+
+    ASSERT_EQ_U64(cq0d_context_compute_agent_freshness(&store, 5000ULL), CQ0D_FRESHNESS_FRESH);
+    ASSERT_EQ_U64(cq0d_context_compute_source_freshness(&store, CQ0D_SOURCE_NETWORK_WFP_ALE, 5000ULL), CQ0D_FRESHNESS_FRESH);
+    ASSERT_EQ_U64(cq0d_context_compute_source_freshness(&store, CQ0D_SOURCE_FILE_MINIFILTER, 5000ULL), CQ0D_FRESHNESS_STALE);
+
+    /* File check against stalled FILE_MINIFILTER abstains as STALE_COLLECTOR even with live Agent + Network */
+    ev = make_prod_event(2ULL, 10ULL, 1ULL, 5000ULL, CQ0D_EVENT_RESOURCE_OPEN, CQ0D_SOURCE_FILE_MINIFILTER, proc);
+    ev.resource.metadata_presence = CQ0D_PRESENCE_PRESENT;
+    ev.resource.file_id = 444ULL;
+    ev.resource.resource_class = CQ0D_RESOURCE_DEVELOPER_WORKSPACE;
+    req = make_request(CQ0D_MODE_AUDIT_ONLY, CQ0D_PROFILE_PRODUCTION, 1ULL, 5000ULL, &ev, &store, &pol);
+    ASSERT_EQ_U64(cq0d_decision_evaluate(&req, &res), CQ0D_DECISION_OK);
+    ASSERT_EQ_U64(res.agent_freshness, CQ0D_FRESHNESS_FRESH);
+    ASSERT_EQ_U64(res.source_freshness, CQ0D_FRESHNESS_STALE);
+    ASSERT_EQ_U64(res.action, CQ0D_ACTION_ABSTAIN);
+    ASSERT_EQ_U64(res.reason_code, CQ0D_REASON_ABSTAIN_STALE_COLLECTOR);
+    return 0;
+}
+
+static int test_replay_truncation_epoch_rotation(void)
+{
+    cq0d_context_store_t store;
+    seq_tracker_t seq;
+    cq0d_hard_policy_t pol = make_default_policy(1ULL);
+    cq0d_process_lifetime_id_t proc = make_proc_id(9401U, 0xD401ULL, 1ULL, 1000ULL);
+    cq0d_event_t ev;
+    cq0d_decision_request_t req;
+    cq0d_decision_result_t res;
+    uint32_t i;
+
+    seq_tracker_init(&seq);
+    ASSERT_EQ_U64(cq0d_context_store_init(&store, 1ULL, 10000000ULL), CQ0D_CTX_OK);
+    ASSERT_EQ_U64(prime_prod_sensors(&store, 1ULL, 1000ULL), 0);
+
+    ev = make_prod_event(1ULL, 1ULL, seq_next(&seq, CQ0D_SOURCE_PROCESS_NOTIFY), 1000ULL,
+        CQ0D_EVENT_PROCESS_CREATE, CQ0D_SOURCE_PROCESS_NOTIFY, proc);
+    ASSERT_EQ_U64(cq0d_context_ingest_event(&store, &ev, 1ULL, NULL), CQ0D_CTX_OK);
+
+    for (i = 0U; i < CQ0D_REPLAY_WINDOW_CAPACITY; ++i) {
+        ev = make_prod_event(1ULL, 100ULL + i, seq_next(&seq, CQ0D_SOURCE_FILE_MINIFILTER), 1100ULL + i,
+            CQ0D_EVENT_RESOURCE_OPEN, CQ0D_SOURCE_FILE_MINIFILTER, proc);
+        ev.resource.metadata_presence = CQ0D_PRESENCE_PRESENT;
+        ev.resource.file_id = 300ULL;
+        ev.resource.resource_class = CQ0D_RESOURCE_DEVELOPER_WORKSPACE;
+        ASSERT_EQ_U64(cq0d_context_ingest_event(&store, &ev, 1ULL, NULL), CQ0D_CTX_OK);
+    }
+
+    ASSERT_TRUE(store.replay_history_truncated);
+    ASSERT_EQ_U64(store.replay_window_evictions, 1ULL);
+
+    ev = make_prod_event(1ULL, 9999ULL, seq_next(&seq, CQ0D_SOURCE_NETWORK_WFP_ALE), 2000ULL,
+        CQ0D_EVENT_CONNECTION_ATTEMPT, CQ0D_SOURCE_NETWORK_WFP_ALE, proc);
+    ev.network.metadata_presence = CQ0D_PRESENCE_PRESENT;
+    ev.network.ip_version = 4U;
+    ev.network.remote_port = 443U;
+    ev.network.dest_class = CQ0D_DEST_UNAPPROVED_EXTERNAL;
+    ev.evidence_flags |= CQ0D_EVIDENCE_NET_TUPLE_VALID;
+
+    /* Production default: sequence-bounded after window -> normal volume stays ALLOW while reporting truncation */
+    pol.replay_truncation_policy = CQ0D_REPLAY_POLICY_SEQUENCE_BOUNDED_AFTER_WINDOW;
+    req = make_request(CQ0D_MODE_AUDIT_ONLY, CQ0D_PROFILE_PRODUCTION, 1ULL, 2000ULL, &ev, &store, &pol);
+    ASSERT_EQ_U64(cq0d_decision_evaluate(&req, &res), CQ0D_DECISION_OK);
+    ASSERT_EQ_U64(res.action, CQ0D_ACTION_ALLOW);
+    ASSERT_TRUE(res.replay_history_truncated);
+
+    /* Strict fail-closed policy abstains until epoch rotation */
+    pol.replay_truncation_policy = CQ0D_REPLAY_POLICY_ABSTAIN_UNTIL_EPOCH_ROTATION;
+    req = make_request(CQ0D_MODE_AUDIT_ONLY, CQ0D_PROFILE_PRODUCTION, 1ULL, 2000ULL, &ev, &store, &pol);
+    ASSERT_EQ_U64(cq0d_decision_evaluate(&req, &res), CQ0D_DECISION_OK);
+    ASSERT_EQ_U64(res.action, CQ0D_ACTION_ABSTAIN);
+    ASSERT_EQ_U64(res.reason_code, CQ0D_REASON_ABSTAIN_REPLAY_WINDOW_TRUNCATED);
+
+    /* Rotate replay epoch -> truncation cleared cleanly while cumulative eviction stats stay preserved */
+    ASSERT_EQ_U64(cq0d_context_rotate_replay_epoch(&store, 1ULL), CQ0D_CTX_ERR_RECOVERY_PRECONDITION);
+    ASSERT_EQ_U64(cq0d_context_rotate_replay_epoch(&store, 2ULL), CQ0D_CTX_OK);
+    ASSERT_EQ_U64(store.replay_epoch, 2ULL);
+    ASSERT_TRUE(!store.replay_history_truncated);
+    ASSERT_EQ_U64(store.replay_window_evictions, 1ULL);
+
+    req = make_request(CQ0D_MODE_AUDIT_ONLY, CQ0D_PROFILE_PRODUCTION, 1ULL, 2000ULL, &ev, &store, &pol);
+    ASSERT_EQ_U64(cq0d_decision_evaluate(&req, &res), CQ0D_DECISION_OK);
+    ASSERT_EQ_U64(res.action, CQ0D_ACTION_ALLOW);
+    return 0;
+}
+
 int main(void)
 {
     typedef struct test_case {
@@ -1313,14 +1759,19 @@ int main(void)
         { "test_evidence_retention_and_taint_provenance", test_evidence_retention_and_taint_provenance },
         { "test_strict_validation_and_store_corruption_bounds", test_strict_validation_and_store_corruption_bounds },
         { "test_decision_vs_enforcement_semantics", test_decision_vs_enforcement_semantics },
-        { "test_deterministic_mutation_fuzz_corpus", test_deterministic_mutation_fuzz_corpus }
+        { "test_deterministic_mutation_fuzz_corpus", test_deterministic_mutation_fuzz_corpus },
+        { "test_recoverable_stream_degradation_and_false_recovery_prevention", test_recoverable_stream_degradation_and_false_recovery_prevention },
+        { "test_two_stage_ingest_receipt_vs_context_failures", test_two_stage_ingest_receipt_vs_context_failures },
+        { "test_capacity_exhaustion_degradation_and_recovery", test_capacity_exhaustion_degradation_and_recovery },
+        { "test_agent_vs_source_heartbeat_and_startup", test_agent_vs_source_heartbeat_and_startup },
+        { "test_replay_truncation_epoch_rotation", test_replay_truncation_epoch_rotation }
     };
 
     const size_t total = sizeof(cases) / sizeof(cases[0]);
     size_t passed = 0U;
     size_t i;
 
-    printf("CQ-0D Stage B1.1 Adversarial Validation & Hardening — Synthetic Unit Tests (%zu cases)\n", total);
+    printf("CQ-0D Stage B1.1.1 Stream Recovery & Consistency — Synthetic Unit Tests (%zu cases)\n", total);
     for (i = 0U; i < total; ++i) {
         int rc = cases[i].fn();
         if (rc != 0) {
