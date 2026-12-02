@@ -1,0 +1,63 @@
+# Visual Studio / IDE user-specific & cache files
+.vs/
+*.suo
+*.user
+*.userosscache
+*.sln.docstates
+*.opensdf
+*.sdf
+*.VC.db
+*.VC.opendb
+
+# MSBuild / WDK build outputs & intermediate artifacts
+build/
+obj/
+x64/
+x86/
+ARM64/
+Debug/
+Release/
+*.tlog/
+*.obj
+*.pdb
+*.ilk
+*.idb
+*.iobj
+*.ipdb
+*.lastbuildstate
+*.recipe
+*.log
+*.sys
+*.exe
+*.dll
+*.lib
+*.exp
+*.cat
+*.inf.tmp
+
+# Certificates, private keys, and crash dumps (must never be committed)
+*.cer
+*.crt
+*.pfx
+*.p12
+*.pvk
+*.pem
+*.key
+*.spc
+*.snk
+*.dmp
+*.mdmp
+
+# Rust / Cargo build outputs
+target/
+**/*.rs.bk
+
+# Test results & local agent / environment files
+TestResults/
+*.trx
+.claude/
+.env
+.env.*
+*.tmp
+*.bak
+~$*
