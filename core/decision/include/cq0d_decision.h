@@ -22,7 +22,7 @@ typedef enum cq0d_decision_mode {
 
 /**
  * Distinguishes an evaluation's proposed verdict from actual OS execution.
- * Stage B1.1.1 never performs OS blocking; enforcement remains AUDIT_ONLY/SHADOW.
+ * Stage B1.1.2 never performs OS blocking; enforcement remains AUDIT_ONLY/SHADOW.
  */
 typedef enum cq0d_enforcement_outcome {
     CQ0D_OUTCOME_INVALID = 0,
@@ -76,7 +76,8 @@ typedef enum cq0d_reason_code {
     CQ0D_REASON_ABSTAIN_STALE_AGENT = 19,
     CQ0D_REASON_ABSTAIN_COLLECTOR_NOT_INITIALIZED = 20,
     CQ0D_REASON_ABSTAIN_CAPACITY_OVERFLOW = 21,
-    CQ0D_REASON_ABSTAIN_REPLAY_WINDOW_TRUNCATED = 22
+    CQ0D_REASON_ABSTAIN_REPLAY_WINDOW_TRUNCATED = 22,
+    CQ0D_REASON_ABSTAIN_INCOMPLETE_LINEAGE = 23
 } cq0d_reason_code_t;
 
 typedef enum cq0d_floor_verdict {
@@ -151,6 +152,7 @@ typedef struct cq0d_decision_result {
     cq0d_reason_code_t reason_code;
     cq0d_decision_mode_t decision_mode;
     cq0d_enforcement_point_t enforcement_point;
+    cq0d_lineage_status_t lineage_status;
     cq0d_context_freshness_t context_freshness;
     cq0d_context_freshness_t process_freshness;
     cq0d_context_freshness_t agent_freshness;
@@ -171,7 +173,7 @@ typedef struct cq0d_decision_result {
     bool evidence_history_truncated;
     bool replay_history_truncated;
     bool capacity_degraded;
-    bool confidence_is_calibrated; /* Always false in Stage B1.1.1 */
+    bool confidence_is_calibrated; /* Always false in Stage B1.1.2 */
     bool is_synthetic_evaluation;
     uint8_t reserved[1];
 } cq0d_decision_result_t;

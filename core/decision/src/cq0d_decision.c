@@ -61,7 +61,9 @@ static bool cq0d_has_telemetry_gap(
     }
 
     if ((store != NULL) &&
-        (store->stream_telemetry_incomplete || store->capacity_degraded)) {
+        (store->stream_telemetry_incomplete ||
+         store->capacity_degraded ||
+         store->overflow_history_truncated)) {
         return true;
     }
 
@@ -314,6 +316,7 @@ cq0d_decision_status_t cq0d_decision_evaluate(
     bool unsupported_coverage;
     bool abstain_for_replay;
     bool overflow_rejected_lifetime;
+    bool unresolved_lineage;
 
     if ((request == NULL) ||
         (out_result == NULL) ||
@@ -347,6 +350,7 @@ cq0d_decision_status_t cq0d_decision_evaluate(
     out_result->policy_generation = request->policy_generation;
     out_result->model_generation = 0ULL;
     out_result->evaluation_duration_ns = request->evaluation_duration_ns;
+    out_result->lineage_status = CQ0D_LINEAGE_UNRESOLVED;
     out_result->context_freshness = CQ0D_FRESHNESS_MISSING;
     out_result->process_freshness = CQ0D_FRESHNESS_MISSING;
     out_result->agent_freshness = CQ0D_FRESHNESS_MISSING;
@@ -354,7 +358,8 @@ cq0d_decision_status_t cq0d_decision_evaluate(
     out_result->collector_freshness = CQ0D_FRESHNESS_MISSING;
     out_result->stream_freshness = CQ0D_FRESHNESS_MISSING;
     out_result->replay_history_truncated = request->store->replay_history_truncated;
-    out_result->capacity_degraded = request->store->capacity_degraded;
+    out_result->capacity_degraded =
+        request->store->capacity_degraded || request->store->overflow_history_truncated;
     out_result->is_synthetic_evaluation =
         (request->profile == CQ0D_PROFILE_SYNTHETIC_TEST) ||
         cq0d_event_is_synthetic(request->event);
@@ -393,6 +398,24 @@ cq0d_decision_status_t cq0d_decision_evaluate(
     }
 
     ctx = cq0d_context_find_by_lifetime(request->store, &request->event->process_id);
+    if (ctx != NULL) {
+        out_result->lineage_status = ctx->lineage_status;
+        if ((request->event->parent_presence == CQ0D_PRESENCE_PRESENT) &&
+            ((ctx->parent_presence != CQ0D_PRESENCE_PRESENT) ||
+             !cq0d_lifetime_id_equals(&request->event->parent_id, &ctx->parent_identity))) {
+            out_result->context_telemetry_incomplete = true;
+            cq0d_finalize_result(
+                out_result,
+                CQ0D_ACTION_ABSTAIN,
+                CQ0D_REASON_ABSTAIN_CORRUPT_OR_INVALID_INPUT,
+                CQ0D_CERTAINTY_UNCERTAIN_OR_DEGRADED,
+                0U,
+                request->event,
+                ctx);
+            return CQ0D_DECISION_OK;
+        }
+    }
+
     overflow_rejected_lifetime =
         (ctx == NULL) &&
         cq0d_context_is_lifetime_overflow_rejected(request->store, &request->event->process_id);
@@ -435,9 +458,13 @@ cq0d_decision_status_t cq0d_decision_evaluate(
         request->store->replay_history_truncated &&
         (request->policy->abstain_on_replay_truncation ||
          (request->policy->replay_truncation_policy == CQ0D_REPLAY_POLICY_ABSTAIN_UNTIL_EPOCH_ROTATION));
+    unresolved_lineage =
+        (ctx != NULL) &&
+        ((ctx->incomplete_reason_flags & CQ0D_INCOMPLETE_PARENT_LINEAGE) != 0U);
 
     out_result->context_telemetry_incomplete =
-        incomplete_telemetry || unsupported_coverage || abstain_for_replay || overflow_rejected_lifetime;
+        incomplete_telemetry || unsupported_coverage || abstain_for_replay ||
+        overflow_rejected_lifetime || unresolved_lineage;
 
     /* Layer 1: Deterministic Hard Policy Floor. */
     floor_eval = cq0d_eval_hard_policy_floor(request->event, ctx, request->policy);
@@ -547,7 +574,8 @@ cq0d_decision_status_t cq0d_decision_evaluate(
         return CQ0D_DECISION_OK;
     }
 
-    if (request->store->capacity_degraded && request->policy->abstain_on_incomplete_telemetry) {
+    if ((request->store->capacity_degraded || request->store->overflow_history_truncated) &&
+        request->policy->abstain_on_incomplete_telemetry) {
         cq0d_finalize_result(
             out_result,
             CQ0D_ACTION_ABSTAIN,
@@ -583,6 +611,18 @@ cq0d_decision_status_t cq0d_decision_evaluate(
         return CQ0D_DECISION_OK;
     }
 
+    if (unresolved_lineage && request->policy->abstain_on_incomplete_telemetry) {
+        cq0d_finalize_result(
+            out_result,
+            CQ0D_ACTION_ABSTAIN,
+            CQ0D_REASON_ABSTAIN_INCOMPLETE_LINEAGE,
+            CQ0D_CERTAINTY_UNCERTAIN_OR_DEGRADED,
+            0U,
+            request->event,
+            ctx);
+        return CQ0D_DECISION_OK;
+    }
+
     if (out_result->context_telemetry_incomplete && request->policy->abstain_on_incomplete_telemetry) {
         cq0d_finalize_result(
             out_result,
@@ -607,7 +647,7 @@ cq0d_decision_status_t cq0d_decision_evaluate(
         return CQ0D_DECISION_OK;
     }
 
-    /* Layer 2: Deterministic Behavioral State Evaluation (no model weights in Stage B1.1.1). */
+    /* Layer 2: Deterministic Behavioral State Evaluation (no model weights in Stage B1.1.2). */
     behavior_eval = cq0d_eval_behavioral_state(
         request->event,
         ctx,

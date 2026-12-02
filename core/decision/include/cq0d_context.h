@@ -34,12 +34,23 @@ typedef enum cq0d_stream_health {
     CQ0D_STREAM_RECOVERING = 3
 } cq0d_stream_health_t;
 
+typedef enum cq0d_lineage_status {
+    CQ0D_LINEAGE_UNRESOLVED = 0,
+    CQ0D_LINEAGE_ROOT_PROCESS = 1,
+    CQ0D_LINEAGE_PARENT_LINKED = 2,
+    CQ0D_LINEAGE_PARENT_EXITED = 3,
+    CQ0D_LINEAGE_PARENT_NEVER_OBSERVED = 4,
+    CQ0D_LINEAGE_PARENT_OVERFLOW_LOST = 5,
+    CQ0D_LINEAGE_PARENT_UNKNOWN_OR_UNSUPPORTED = 6
+} cq0d_lineage_status_t;
+
 enum cq0d_incomplete_reason_bits {
     CQ0D_INCOMPLETE_NONE = 0U,
     CQ0D_INCOMPLETE_TELEMETRY_FLAG = (1U << 0),
     CQ0D_INCOMPLETE_SEQUENCE_GAP = (1U << 1),
     CQ0D_INCOMPLETE_SESSION_RESTART = (1U << 2),
-    CQ0D_INCOMPLETE_CAPACITY_OVERFLOW = (1U << 3)
+    CQ0D_INCOMPLETE_CAPACITY_OVERFLOW = (1U << 3),
+    CQ0D_INCOMPLETE_PARENT_LINEAGE = (1U << 4)
 };
 
 typedef enum cq0d_context_status {
@@ -59,7 +70,9 @@ typedef enum cq0d_context_status {
     CQ0D_CTX_ERR_SYNTHETIC_REJECTED = 13,
     CQ0D_CTX_ERR_SESSION_REGRESSION = 14,
     CQ0D_CTX_ERR_CORRUPT_STORE = 15,
-    CQ0D_CTX_ERR_RECOVERY_PRECONDITION = 16
+    CQ0D_CTX_ERR_RECOVERY_PRECONDITION = 16,
+    CQ0D_CTX_ERR_SESSION_MISMATCH = 17,
+    CQ0D_CTX_ERR_PARENT_MISMATCH = 18
 } cq0d_context_status_t;
 
 typedef struct cq0d_replay_entry {
@@ -110,7 +123,7 @@ typedef struct cq0d_ingest_receipt {
 } cq0d_ingest_receipt_t;
 
 /**
- * Bounded per-process behavioral context. Model state is absent in Stage B1.1.1
+ * Bounded per-process behavioral context. Model state is absent in Stage B1.1.2
  * (model_generation remains 0U).
  * taint_origin_event_id is preserved permanently across rolling evidence_refs
  * truncation.
@@ -119,9 +132,11 @@ typedef struct cq0d_process_context {
     cq0d_process_lifetime_id_t identity;
     cq0d_process_lifetime_id_t parent_identity;
     cq0d_presence_t parent_presence;
+    cq0d_lineage_status_t lineage_status;
     cq0d_lifecycle_state_t lifecycle_state;
     cq0d_signer_trust_t primary_signer_trust;
     uint32_t incomplete_reason_flags;
+    uint32_t reserved;
     uint64_t created_at_ns;
     uint64_t last_event_at_ns;
     uint64_t last_monotonic_seq;
@@ -157,6 +172,8 @@ typedef struct cq0d_context_store {
     uint32_t stream_recovery_threshold;
     uint32_t active_count;
     uint32_t overflow_rejections;
+    uint32_t overflow_evicted_active_count;
+    uint32_t overflow_reconciliation_count;
     uint32_t duplicate_events_rejected;
     uint32_t out_of_order_events_rejected;
     uint32_t missing_context_events;
@@ -169,6 +186,8 @@ typedef struct cq0d_context_store {
     uint64_t stream_received_events;
     uint64_t replay_window_evictions;
     uint64_t replay_epoch;
+    uint64_t overflow_epoch;
+    uint64_t latest_overflow_timestamp_ns;
     uint64_t overflow_untracked_events;
     uint64_t active_session_id;
     uint64_t active_policy_generation;
@@ -228,6 +247,12 @@ cq0d_context_status_t cq0d_context_begin_source_recovery(
 cq0d_context_status_t cq0d_context_recover_capacity(
     cq0d_context_store_t *store,
     uint64_t session_id);
+
+cq0d_context_status_t cq0d_context_reconcile_overflow_epoch(
+    cq0d_context_store_t *store,
+    uint64_t session_id,
+    uint64_t new_overflow_epoch,
+    uint64_t verified_at_ns);
 
 cq0d_context_status_t cq0d_context_rotate_replay_epoch(
     cq0d_context_store_t *store,

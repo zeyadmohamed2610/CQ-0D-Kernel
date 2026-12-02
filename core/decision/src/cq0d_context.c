@@ -2,6 +2,12 @@
 
 #include <string.h>
 
+static bool cq0d_ctx_bool_valid(const bool *flag)
+{
+    const uint8_t raw = *((const uint8_t *)flag);
+    return (raw == 0U) || (raw == 1U);
+}
+
 static void cq0d_sat_inc_u32(uint32_t *counter)
 {
     if (*counter < UINT32_MAX) {
@@ -98,6 +104,7 @@ bool cq0d_context_store_is_valid(const cq0d_context_store_t *store)
         (store->overflow_head >= CQ0D_OVERFLOW_TRACK_CAPACITY) ||
         (store->overflow_count > CQ0D_OVERFLOW_TRACK_CAPACITY) ||
         (store->replay_epoch == 0ULL) ||
+        (store->overflow_epoch == 0ULL) ||
         (store->collector_stale_threshold_ns == 0ULL)) {
         return false;
     }
@@ -109,11 +116,29 @@ bool cq0d_context_store_is_valid(const cq0d_context_store_t *store)
         }
     }
 
+    for (i = 0U; i < store->overflow_count; ++i) {
+        const cq0d_overflow_record_t *rec = &store->overflow_records[i];
+        if (!cq0d_ctx_bool_valid(&rec->active) ||
+            (rec->reserved[0] != 0U) ||
+            (rec->reserved[1] != 0U) ||
+            (rec->reserved[2] != 0U)) {
+            return false;
+        }
+        if (rec->active &&
+            ((rec->source < CQ0D_SOURCE_PROCESS_NOTIFY) ||
+             (rec->source > CQ0D_SOURCE_SYNTHETIC_HARNESS))) {
+            return false;
+        }
+    }
+
     for (i = 0U; i < CQ0D_MAX_PROCESS_CONTEXTS; ++i) {
         const cq0d_process_context_t *slot = &store->slots[i];
 
         if ((slot->lifecycle_state < CQ0D_PROC_FREE) ||
             (slot->lifecycle_state > CQ0D_PROC_EXITING) ||
+            (slot->lineage_status < CQ0D_LINEAGE_UNRESOLVED) ||
+            (slot->lineage_status > CQ0D_LINEAGE_PARENT_UNKNOWN_OR_UNSUPPORTED) ||
+            (slot->reserved != 0U) ||
             (slot->evidence_ref_count > CQ0D_MAX_EVIDENCE_REFS)) {
             return false;
         }
@@ -191,22 +216,46 @@ static void cq0d_record_overflow_event(
     uint64_t rejected_at_ns,
     cq0d_event_source_t source)
 {
+    uint32_t i;
+    int32_t reuse_idx = -1;
+    uint32_t target_idx;
+
     cq0d_sat_inc_u32(&store->overflow_rejections);
     store->capacity_degraded = true;
+    if (rejected_at_ns > store->latest_overflow_timestamp_ns) {
+        store->latest_overflow_timestamp_ns = rejected_at_ns;
+    }
     cq0d_mark_active_processes_incomplete(store, CQ0D_INCOMPLETE_CAPACITY_OVERFLOW);
 
-    if (store->overflow_count == CQ0D_OVERFLOW_TRACK_CAPACITY) {
-        store->overflow_history_truncated = true;
-    } else {
-        store->overflow_count += 1U;
+    /* Prefer reusing a retired inactive slot before evicting an active overflow lifetime. */
+    for (i = 0U; i < store->overflow_count; ++i) {
+        if (!store->overflow_records[i].active) {
+            reuse_idx = (int32_t)i;
+            break;
+        }
     }
 
-    store->overflow_records[store->overflow_head].process_id = *lifetime_id;
-    store->overflow_records[store->overflow_head].event_id = event_id;
-    store->overflow_records[store->overflow_head].rejected_at_ns = rejected_at_ns;
-    store->overflow_records[store->overflow_head].source = source;
-    store->overflow_records[store->overflow_head].active = true;
-    store->overflow_head = (store->overflow_head + 1U) % CQ0D_OVERFLOW_TRACK_CAPACITY;
+    if (reuse_idx >= 0) {
+        target_idx = (uint32_t)reuse_idx;
+    } else if (store->overflow_count < CQ0D_OVERFLOW_TRACK_CAPACITY) {
+        target_idx = store->overflow_head;
+        store->overflow_count += 1U;
+        store->overflow_head = (store->overflow_head + 1U) % CQ0D_OVERFLOW_TRACK_CAPACITY;
+    } else {
+        target_idx = store->overflow_head;
+        store->overflow_history_truncated = true;
+        if (store->overflow_records[target_idx].active) {
+            cq0d_sat_inc_u32(&store->overflow_evicted_active_count);
+        }
+        store->overflow_head = (store->overflow_head + 1U) % CQ0D_OVERFLOW_TRACK_CAPACITY;
+    }
+
+    memset(&store->overflow_records[target_idx], 0, sizeof(store->overflow_records[target_idx]));
+    store->overflow_records[target_idx].process_id = *lifetime_id;
+    store->overflow_records[target_idx].event_id = event_id;
+    store->overflow_records[target_idx].rejected_at_ns = rejected_at_ns;
+    store->overflow_records[target_idx].source = source;
+    store->overflow_records[target_idx].active = true;
 }
 
 static void cq0d_retire_overflow_lifetime_if_present(
@@ -365,6 +414,7 @@ cq0d_context_status_t cq0d_context_store_init_with_profile(
     store->profile = profile;
     store->stream_recovery_threshold = CQ0D_DEFAULT_RECOVERY_THRESHOLD;
     store->replay_epoch = 1ULL;
+    store->overflow_epoch = 1ULL;
     store->active_policy_generation = policy_generation;
     store->collector_stale_threshold_ns = collector_stale_threshold_ns;
     store->max_event_delay_ns = max_event_delay_ns;
@@ -379,16 +429,25 @@ static void cq0d_handle_session_transition(
 
     for (i = 1U; i < CQ0D_SOURCE_STREAM_SLOTS; ++i) {
         cq0d_source_stream_state_t *s = &store->source_streams[i];
-        bool was_initialized = s->initialized;
+        bool was_active = s->initialized ||
+                          (s->health_state == CQ0D_STREAM_DEGRADED_GAP) ||
+                          (s->health_state == CQ0D_STREAM_RECOVERING);
         uint64_t prev_missed = s->missed_seq_count;
         uint64_t prev_gaps = s->historical_gap_events;
+        uint64_t prev_accepted = s->accepted_count;
+        uint64_t prev_ctx_failures = s->context_failure_count;
+        uint64_t prev_recovery_epoch = s->recovery_epoch;
         bool prev_hist_gap = s->historical_gap_recorded;
 
         memset(s, 0, sizeof(*s));
         s->missed_seq_count = prev_missed;
         s->historical_gap_events = prev_gaps;
-        s->historical_gap_recorded = prev_hist_gap || was_initialized;
-        if (was_initialized) {
+        s->accepted_count = prev_accepted;
+        s->context_failure_count = prev_ctx_failures;
+        s->recovery_epoch = prev_recovery_epoch;
+        s->historical_gap_recorded = prev_hist_gap || was_active;
+        if (was_active) {
+            /* Aborts any in-flight recovery and degrades stream for new session verification. */
             s->health_state = CQ0D_STREAM_DEGRADED_GAP;
             s->has_unexplained_gap = true;
             cq0d_sat_add_u64(&s->historical_gap_events, 1ULL);
@@ -464,13 +523,10 @@ cq0d_context_status_t cq0d_context_record_collector_heartbeat(
         cq0d_handle_session_transition(store, session_id);
     }
 
+    /* Updates ONLY the named source's heartbeat; never substitutes for Agent heartbeat. */
     stream = &store->source_streams[(uint32_t)source];
     if (heartbeat_ns > stream->last_heartbeat_ns) {
         stream->last_heartbeat_ns = heartbeat_ns;
-    }
-
-    if (heartbeat_ns > store->agent_last_heartbeat_ns) {
-        store->agent_last_heartbeat_ns = heartbeat_ns;
     }
 
     return CQ0D_CTX_OK;
@@ -500,7 +556,11 @@ cq0d_context_status_t cq0d_context_begin_source_recovery(
         return CQ0D_CTX_ERR_SYNTHETIC_REJECTED;
     }
 
-    if ((store->active_session_id != 0ULL) && (session_id < store->active_session_id)) {
+    /* Strict active-session binding: reject both regressed and unactivated future sessions. */
+    if ((store->active_session_id == 0ULL) || (session_id > store->active_session_id)) {
+        return CQ0D_CTX_ERR_SESSION_MISMATCH;
+    }
+    if (session_id < store->active_session_id) {
         return CQ0D_CTX_ERR_SESSION_REGRESSION;
     }
 
@@ -520,9 +580,6 @@ cq0d_context_status_t cq0d_context_begin_source_recovery(
     if (heartbeat_ns > stream->last_heartbeat_ns) {
         stream->last_heartbeat_ns = heartbeat_ns;
     }
-    if (heartbeat_ns > store->agent_last_heartbeat_ns) {
-        store->agent_last_heartbeat_ns = heartbeat_ns;
-    }
 
     cq0d_refresh_store_stream_incompleteness(store);
     return CQ0D_CTX_OK;
@@ -538,8 +595,10 @@ cq0d_context_status_t cq0d_context_recover_capacity(
         return CQ0D_CTX_ERR_CORRUPT_STORE;
     }
 
-    if ((session_id == 0ULL) ||
-        ((store->active_session_id != 0ULL) && (session_id < store->active_session_id))) {
+    if ((store->active_session_id == 0ULL) || (session_id > store->active_session_id)) {
+        return CQ0D_CTX_ERR_SESSION_MISMATCH;
+    }
+    if (session_id < store->active_session_id) {
         return CQ0D_CTX_ERR_SESSION_REGRESSION;
     }
 
@@ -547,7 +606,11 @@ cq0d_context_status_t cq0d_context_recover_capacity(
         return CQ0D_CTX_ERR_RECOVERY_PRECONDITION;
     }
 
-    /* Require previously overflow-rejected lifetimes to have exited or been retired. */
+    /* Truncated overflow history forbids ordinary recovery; requires epoch reconciliation. */
+    if (store->overflow_history_truncated || (store->overflow_evicted_active_count > 0U)) {
+        return CQ0D_CTX_ERR_RECOVERY_PRECONDITION;
+    }
+
     for (i = 0U; i < store->overflow_count; ++i) {
         if (store->overflow_records[i].active) {
             return CQ0D_CTX_ERR_RECOVERY_PRECONDITION;
@@ -555,6 +618,41 @@ cq0d_context_status_t cq0d_context_recover_capacity(
     }
 
     store->capacity_degraded = false;
+    return CQ0D_CTX_OK;
+}
+
+cq0d_context_status_t cq0d_context_reconcile_overflow_epoch(
+    cq0d_context_store_t *store,
+    uint64_t session_id,
+    uint64_t new_overflow_epoch,
+    uint64_t verified_at_ns)
+{
+    if (!cq0d_context_store_is_valid(store)) {
+        return CQ0D_CTX_ERR_CORRUPT_STORE;
+    }
+
+    if ((store->active_session_id == 0ULL) || (session_id > store->active_session_id)) {
+        return CQ0D_CTX_ERR_SESSION_MISMATCH;
+    }
+    if (session_id < store->active_session_id) {
+        return CQ0D_CTX_ERR_SESSION_REGRESSION;
+    }
+
+    if ((new_overflow_epoch <= store->overflow_epoch) ||
+        (store->active_count >= store->capacity) ||
+        (verified_at_ns < store->latest_overflow_timestamp_ns)) {
+        return CQ0D_CTX_ERR_RECOVERY_PRECONDITION;
+    }
+
+    /* Authoritative control-plane snapshot reconciliation resolves untracked overflow population. */
+    memset(store->overflow_records, 0, sizeof(store->overflow_records));
+    store->overflow_head = 0U;
+    store->overflow_count = 0U;
+    store->overflow_history_truncated = false;
+    store->overflow_evicted_active_count = 0U;
+    store->capacity_degraded = false;
+    store->overflow_epoch = new_overflow_epoch;
+    cq0d_sat_inc_u32(&store->overflow_reconciliation_count);
     return CQ0D_CTX_OK;
 }
 
@@ -678,7 +776,6 @@ cq0d_context_freshness_t cq0d_context_compute_collector_freshness(
     uint64_t now_ns)
 {
     cq0d_context_freshness_t agent_f = cq0d_context_compute_agent_freshness(store, now_ns);
-    cq0d_context_freshness_t source_f;
 
     if (agent_f != CQ0D_FRESHNESS_FRESH) {
         return agent_f;
@@ -688,8 +785,7 @@ cq0d_context_freshness_t cq0d_context_compute_collector_freshness(
         return CQ0D_FRESHNESS_FRESH;
     }
 
-    source_f = cq0d_context_compute_source_freshness(store, source, now_ns);
-    return source_f;
+    return cq0d_context_compute_source_freshness(store, source, now_ns);
 }
 
 cq0d_context_freshness_t cq0d_context_compute_stream_freshness(
@@ -724,14 +820,12 @@ cq0d_context_freshness_t cq0d_context_compute_freshness(
 {
     cq0d_context_freshness_t proc_fresh =
         cq0d_context_compute_process_freshness(store, ctx, 0ULL, now_ns);
-    cq0d_context_freshness_t agent_fresh;
 
     if (proc_fresh != CQ0D_FRESHNESS_FRESH) {
         return proc_fresh;
     }
 
-    agent_fresh = cq0d_context_compute_agent_freshness(store, now_ns);
-    return agent_fresh;
+    return cq0d_context_compute_agent_freshness(store, now_ns);
 }
 
 static cq0d_context_status_t cq0d_validate_source_ordering(
@@ -791,11 +885,9 @@ static void cq0d_commit_transport_receipt(
     stream->initialized = true;
     stream->last_monotonic_seq = event->monotonic_seq;
     stream->last_timestamp_ns = event->timestamp_ns;
+    /* Updates ONLY the emitting source stream heartbeat; independent from Agent heartbeat. */
     if (event->timestamp_ns > stream->last_heartbeat_ns) {
         stream->last_heartbeat_ns = event->timestamp_ns;
-    }
-    if (event->timestamp_ns > store->agent_last_heartbeat_ns) {
-        store->agent_last_heartbeat_ns = event->timestamp_ns;
     }
 
     cq0d_sat_add_u64(&stream->accepted_count, 1ULL);
@@ -828,7 +920,6 @@ static void cq0d_commit_transport_receipt(
                 stream->has_unexplained_gap = false;
             }
         }
-        /* DEGRADED_GAP never self-heals until explicit cq0d_context_begin_source_recovery. */
     }
 
     cq0d_refresh_store_stream_incompleteness(store);
@@ -843,6 +934,7 @@ static cq0d_context_status_t cq0d_mutate_process_create(
     uint32_t i;
     int32_t free_idx = -1;
     int32_t parent_idx = -1;
+    cq0d_lineage_status_t resolved_lineage;
     cq0d_process_context_t *slot;
 
     if (cq0d_is_exited_tombstone(store, &event->process_id)) {
@@ -877,10 +969,22 @@ static cq0d_context_status_t cq0d_mutate_process_create(
 
     if (event->parent_presence == CQ0D_PRESENCE_PRESENT) {
         parent_idx = cq0d_find_slot_index_by_lifetime(store, &event->parent_id);
-        if ((parent_idx >= 0) &&
-            (store->slots[parent_idx].child_process_count == UINT32_MAX)) {
-            return CQ0D_CTX_ERR_COUNTER_OVERFLOW;
+        if (parent_idx >= 0) {
+            if (store->slots[parent_idx].child_process_count == UINT32_MAX) {
+                return CQ0D_CTX_ERR_COUNTER_OVERFLOW;
+            }
+            resolved_lineage = CQ0D_LINEAGE_PARENT_LINKED;
+        } else if (cq0d_is_exited_tombstone(store, &event->parent_id)) {
+            resolved_lineage = CQ0D_LINEAGE_PARENT_EXITED;
+        } else if (cq0d_context_is_lifetime_overflow_rejected(store, &event->parent_id)) {
+            resolved_lineage = CQ0D_LINEAGE_PARENT_OVERFLOW_LOST;
+        } else {
+            resolved_lineage = CQ0D_LINEAGE_PARENT_NEVER_OBSERVED;
         }
+    } else if (event->parent_presence == CQ0D_PRESENCE_MISSING) {
+        resolved_lineage = CQ0D_LINEAGE_ROOT_PROCESS;
+    } else {
+        resolved_lineage = CQ0D_LINEAGE_PARENT_UNKNOWN_OR_UNSUPPORTED;
     }
 
     slot = &store->slots[free_idx];
@@ -890,6 +994,7 @@ static cq0d_context_status_t cq0d_mutate_process_create(
     if (event->parent_presence == CQ0D_PRESENCE_PRESENT) {
         slot->parent_identity = event->parent_id;
     }
+    slot->lineage_status = resolved_lineage;
     slot->lifecycle_state = CQ0D_PROC_ACTIVE;
     slot->primary_signer_trust =
         (event->image.metadata_presence == CQ0D_PRESENCE_PRESENT)
@@ -918,6 +1023,17 @@ static cq0d_context_status_t cq0d_mutate_process_create(
     if (store->capacity_degraded) {
         slot->telemetry_incomplete = true;
         slot->incomplete_reason_flags |= CQ0D_INCOMPLETE_CAPACITY_OVERFLOW;
+        cq0d_sat_inc_u32(&slot->telemetry_gap_count);
+    }
+    if ((resolved_lineage == CQ0D_LINEAGE_PARENT_EXITED) ||
+        (resolved_lineage == CQ0D_LINEAGE_PARENT_NEVER_OBSERVED) ||
+        (resolved_lineage == CQ0D_LINEAGE_PARENT_OVERFLOW_LOST) ||
+        (resolved_lineage == CQ0D_LINEAGE_PARENT_UNKNOWN_OR_UNSUPPORTED)) {
+        slot->telemetry_incomplete = true;
+        slot->incomplete_reason_flags |= CQ0D_INCOMPLETE_PARENT_LINEAGE;
+        if (resolved_lineage == CQ0D_LINEAGE_PARENT_OVERFLOW_LOST) {
+            slot->incomplete_reason_flags |= CQ0D_INCOMPLETE_CAPACITY_OVERFLOW;
+        }
         cq0d_sat_inc_u32(&slot->telemetry_gap_count);
     }
 
@@ -965,6 +1081,12 @@ static cq0d_context_status_t cq0d_mutate_existing_process(
     }
 
     ctx = &store->slots[slot_idx];
+    if ((event->parent_presence == CQ0D_PRESENCE_PRESENT) &&
+        ((ctx->parent_presence != CQ0D_PRESENCE_PRESENT) ||
+         !cq0d_lifetime_id_equals(&event->parent_id, &ctx->parent_identity))) {
+        return CQ0D_CTX_ERR_PARENT_MISMATCH;
+    }
+
     temp_ctx = *ctx;
 
     if (!cq0d_checked_inc_u64(&temp_ctx.state_generation)) {
@@ -1152,17 +1274,12 @@ cq0d_context_status_t cq0d_context_ingest_event_ex(
         return seq_status;
     }
 
-    /*
-     * Stage 1 commit: syntactically valid, monotonically ordered event receipt
-     * advances stream watermark and replay protection independently of Stage 2.
-     */
     cq0d_commit_transport_receipt(store, event, gap_detected, missed_delta);
     receipt.sequence_accepted = true;
     receipt.replay_recorded = true;
     receipt.gap_detected = gap_detected;
     receipt.missed_sequences = missed_delta;
 
-    /* Stage 2: process-context state mutation. */
     if (event->type == CQ0D_EVENT_PROCESS_CREATE) {
         ctx_status = cq0d_mutate_process_create(
             store,
