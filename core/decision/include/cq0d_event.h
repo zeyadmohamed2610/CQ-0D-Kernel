@@ -10,7 +10,17 @@ extern "C" {
 #endif
 
 #define CQ0D_EVENT_SCHEMA_MAJOR ((uint16_t)1U)
-#define CQ0D_EVENT_SCHEMA_MINOR ((uint16_t)0U)
+#define CQ0D_EVENT_SCHEMA_MINOR ((uint16_t)1U)
+
+/**
+ * Explicit runtime ingestion profile separating production telemetry from
+ * synthetic unit-test fixtures. Production paths reject synthetic inputs.
+ */
+typedef enum cq0d_ingest_profile {
+    CQ0D_PROFILE_INVALID = 0,
+    CQ0D_PROFILE_PRODUCTION = 1,
+    CQ0D_PROFILE_SYNTHETIC_TEST = 2
+} cq0d_ingest_profile_t;
 
 /**
  * Explicit data availability/quality state so missing, stale, unknown, or
@@ -45,6 +55,8 @@ typedef enum cq0d_event_source {
     CQ0D_SOURCE_NETWORK_WFP_ALE = 4,
     CQ0D_SOURCE_SYNTHETIC_HARNESS = 5
 } cq0d_event_source_t;
+
+#define CQ0D_PROD_SOURCE_COUNT 4U
 
 typedef enum cq0d_enforcement_point {
     CQ0D_ENFORCE_NONE = 0,
@@ -93,6 +105,17 @@ enum cq0d_evidence_bits {
     CQ0D_EVIDENCE_SYNTHETIC_FIXTURE = (1U << 8)
 };
 
+#define CQ0D_ALL_EVIDENCE_BITS            \
+    (CQ0D_EVIDENCE_LIFETIME_VERIFIED |    \
+     CQ0D_EVIDENCE_PARENT_LINEAGE_VALID | \
+     CQ0D_EVIDENCE_IMAGE_ID_VALID |       \
+     CQ0D_EVIDENCE_FILE_ID_VALID |        \
+     CQ0D_EVIDENCE_READ_BYTES_VERIFIED |  \
+     CQ0D_EVIDENCE_NET_TUPLE_VALID |      \
+     CQ0D_EVIDENCE_TELEMETRY_GAP |        \
+     CQ0D_EVIDENCE_TRUNCATED_METADATA |   \
+     CQ0D_EVIDENCE_SYNTHETIC_FIXTURE)
+
 enum cq0d_coverage_bits {
     CQ0D_COVERAGE_NONE = 0U,
     CQ0D_COVERAGE_PROCESS_FULL = (1U << 0),
@@ -105,6 +128,16 @@ enum cq0d_coverage_bits {
     CQ0D_COVERAGE_QUEUE_LOSS_PRIOR = (1U << 7)
 };
 
+#define CQ0D_ALL_COVERAGE_BITS             \
+    (CQ0D_COVERAGE_PROCESS_FULL |          \
+     CQ0D_COVERAGE_IMAGE_MAP_OBSERVED |    \
+     CQ0D_COVERAGE_FILE_CREATE_PATH |      \
+     CQ0D_COVERAGE_FILE_READ_IRP |         \
+     CQ0D_COVERAGE_NET_ALE_CONNECT |       \
+     CQ0D_COVERAGE_UNSUPPORTED_FASTIO |    \
+     CQ0D_COVERAGE_UNSUPPORTED_SECTION_MAP | \
+     CQ0D_COVERAGE_QUEUE_LOSS_PRIOR)
+
 typedef enum cq0d_event_status {
     CQ0D_EVENT_OK = 0,
     CQ0D_EVENT_ERR_NULL_PTR = 1,
@@ -115,7 +148,12 @@ typedef enum cq0d_event_status {
     CQ0D_EVENT_ERR_INVALID_SOURCE = 6,
     CQ0D_EVENT_ERR_INVALID_PROCESS_LIFETIME = 7,
     CQ0D_EVENT_ERR_SEMANTIC_VIOLATION = 8,
-    CQ0D_EVENT_ERR_UNSUPPORTED_METADATA = 9
+    CQ0D_EVENT_ERR_UNSUPPORTED_METADATA = 9,
+    CQ0D_EVENT_ERR_SYNTHETIC_IN_PRODUCTION = 10,
+    CQ0D_EVENT_ERR_NONZERO_RESERVED = 11,
+    CQ0D_EVENT_ERR_UNKNOWN_FLAGS = 12,
+    CQ0D_EVENT_ERR_INVALID_CLASS = 13,
+    CQ0D_EVENT_ERR_INVALID_PROFILE = 14
 } cq0d_event_status_t;
 
 /**
@@ -165,10 +203,18 @@ typedef struct cq0d_network_metadata {
     cq0d_presence_t metadata_presence;
 } cq0d_network_metadata_t;
 
+/**
+ * Versioned Windows telemetry event.
+ * Identity & Sequencing Contract (Stage B1.1):
+ * - session_id: strictly monotonic collector/agent boot or restart session ID (> 0).
+ * - event_id: strictly unique within (session_id, source) (> 0).
+ * - monotonic_seq: per-source contiguous 1-based counter within session_id (> 0).
+ */
 typedef struct cq0d_event {
     uint16_t schema_major;
     uint16_t schema_minor;
     uint32_t struct_size;
+    uint64_t session_id;
     uint64_t event_id;
     uint64_t monotonic_seq;
     uint64_t timestamp_ns;
@@ -191,7 +237,11 @@ bool cq0d_lifetime_id_is_valid(const cq0d_process_lifetime_id_t *id);
 bool cq0d_lifetime_id_equals(
     const cq0d_process_lifetime_id_t *lhs,
     const cq0d_process_lifetime_id_t *rhs);
+bool cq0d_event_is_synthetic(const cq0d_event_t *event);
 cq0d_event_status_t cq0d_event_validate(const cq0d_event_t *event);
+cq0d_event_status_t cq0d_event_validate_with_profile(
+    const cq0d_event_t *event,
+    cq0d_ingest_profile_t profile);
 cq0d_enforcement_point_t cq0d_event_enforcement_point(cq0d_event_type_t type);
 
 #ifdef __cplusplus

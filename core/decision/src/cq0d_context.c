@@ -29,6 +29,52 @@ static bool cq0d_checked_inc_u64(uint64_t *counter)
     return true;
 }
 
+static bool cq0d_source_index_valid(cq0d_event_source_t source)
+{
+    return (source >= CQ0D_SOURCE_PROCESS_NOTIFY) &&
+           (source <= CQ0D_SOURCE_SYNTHETIC_HARNESS) &&
+           ((uint32_t)source < CQ0D_SOURCE_STREAM_SLOTS);
+}
+
+bool cq0d_context_store_is_valid(const cq0d_context_store_t *store)
+{
+    uint32_t i;
+    uint32_t counted_active = 0U;
+
+    if (store == NULL) {
+        return false;
+    }
+
+    if ((store->struct_size != (uint32_t)sizeof(*store)) ||
+        (store->capacity != CQ0D_MAX_PROCESS_CONTEXTS) ||
+        ((store->profile != CQ0D_PROFILE_PRODUCTION) &&
+         (store->profile != CQ0D_PROFILE_SYNTHETIC_TEST)) ||
+        (store->active_count > CQ0D_MAX_PROCESS_CONTEXTS) ||
+        (store->tombstone_head >= CQ0D_EXITED_TOMBSTONE_CAPACITY) ||
+        (store->tombstone_count > CQ0D_EXITED_TOMBSTONE_CAPACITY) ||
+        (store->replay_head >= CQ0D_REPLAY_WINDOW_CAPACITY) ||
+        (store->replay_count > CQ0D_REPLAY_WINDOW_CAPACITY) ||
+        (store->collector_stale_threshold_ns == 0ULL)) {
+        return false;
+    }
+
+    for (i = 0U; i < CQ0D_MAX_PROCESS_CONTEXTS; ++i) {
+        const cq0d_process_context_t *slot = &store->slots[i];
+
+        if ((slot->lifecycle_state < CQ0D_PROC_FREE) ||
+            (slot->lifecycle_state > CQ0D_PROC_EXITING) ||
+            (slot->evidence_ref_count > CQ0D_MAX_EVIDENCE_REFS)) {
+            return false;
+        }
+
+        if (slot->lifecycle_state == CQ0D_PROC_ACTIVE) {
+            counted_active += 1U;
+        }
+    }
+
+    return counted_active == store->active_count;
+}
+
 static int32_t cq0d_find_slot_index_by_lifetime(
     const cq0d_context_store_t *store,
     const cq0d_process_lifetime_id_t *lifetime_id)
@@ -87,15 +133,58 @@ static void cq0d_record_exited_tombstone(
     }
 }
 
+static bool cq0d_is_event_replayed(
+    const cq0d_context_store_t *store,
+    const cq0d_event_t *event)
+{
+    uint32_t i;
+
+    for (i = 0U; i < store->replay_count; ++i) {
+        const cq0d_replay_entry_t *entry = &store->replay_window[i];
+        if ((entry->session_id == event->session_id) &&
+            (entry->source == event->source) &&
+            (entry->event_id == event->event_id)) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+static void cq0d_record_replay_entry(
+    cq0d_context_store_t *store,
+    const cq0d_event_t *event)
+{
+    if (store->replay_count == CQ0D_REPLAY_WINDOW_CAPACITY) {
+        store->replay_history_truncated = true;
+        if (store->replay_window_evictions < UINT64_MAX) {
+            store->replay_window_evictions += 1ULL;
+        }
+    } else {
+        store->replay_count += 1U;
+    }
+
+    store->replay_window[store->replay_head].session_id = event->session_id;
+    store->replay_window[store->replay_head].event_id = event->event_id;
+    store->replay_window[store->replay_head].source = event->source;
+    store->replay_window[store->replay_head].reserved = 0U;
+    store->replay_head = (store->replay_head + 1U) % CQ0D_REPLAY_WINDOW_CAPACITY;
+}
+
 static void cq0d_append_evidence_ref(cq0d_process_context_t *ctx, uint64_t event_id)
 {
     uint32_t i;
+
+    cq0d_sat_inc_u32(&ctx->total_evidence_events_seen);
 
     if (ctx->evidence_ref_count < CQ0D_MAX_EVIDENCE_REFS) {
         ctx->evidence_refs[ctx->evidence_ref_count] = event_id;
         ctx->evidence_ref_count += 1U;
         return;
     }
+
+    ctx->evidence_history_truncated = true;
+    cq0d_sat_inc_u32(&ctx->evidence_refs_discarded);
 
     for (i = 1U; i < CQ0D_MAX_EVIDENCE_REFS; ++i) {
         ctx->evidence_refs[i - 1U] = ctx->evidence_refs[i];
@@ -134,17 +223,68 @@ static bool cq0d_event_indicates_incomplete_telemetry(const cq0d_event_t *event)
 cq0d_context_status_t cq0d_context_store_init(
     cq0d_context_store_t *store,
     uint64_t policy_generation,
-    uint64_t stale_threshold_ns)
+    uint64_t collector_stale_threshold_ns)
 {
-    if ((store == NULL) || (policy_generation == 0ULL) || (stale_threshold_ns == 0ULL)) {
+    return cq0d_context_store_init_with_profile(
+        store,
+        CQ0D_PROFILE_PRODUCTION,
+        policy_generation,
+        collector_stale_threshold_ns,
+        0ULL);
+}
+
+cq0d_context_status_t cq0d_context_store_init_with_profile(
+    cq0d_context_store_t *store,
+    cq0d_ingest_profile_t profile,
+    uint64_t policy_generation,
+    uint64_t collector_stale_threshold_ns,
+    uint64_t max_event_delay_ns)
+{
+    if ((store == NULL) ||
+        ((profile != CQ0D_PROFILE_PRODUCTION) &&
+         (profile != CQ0D_PROFILE_SYNTHETIC_TEST)) ||
+        (policy_generation == 0ULL) ||
+        (collector_stale_threshold_ns == 0ULL)) {
         return CQ0D_CTX_ERR_INVALID_ARG;
     }
 
     memset(store, 0, sizeof(*store));
     store->struct_size = (uint32_t)sizeof(*store);
     store->capacity = CQ0D_MAX_PROCESS_CONTEXTS;
+    store->profile = profile;
     store->active_policy_generation = policy_generation;
-    store->stale_threshold_ns = stale_threshold_ns;
+    store->collector_stale_threshold_ns = collector_stale_threshold_ns;
+    store->max_event_delay_ns = max_event_delay_ns;
+    return CQ0D_CTX_OK;
+}
+
+cq0d_context_status_t cq0d_context_record_collector_heartbeat(
+    cq0d_context_store_t *store,
+    cq0d_event_source_t source,
+    uint64_t session_id,
+    uint64_t heartbeat_ns)
+{
+    if (!cq0d_context_store_is_valid(store)) {
+        return CQ0D_CTX_ERR_CORRUPT_STORE;
+    }
+
+    if ((session_id == 0ULL) || (heartbeat_ns == 0ULL) ||
+        !cq0d_source_index_valid(source)) {
+        return CQ0D_CTX_ERR_INVALID_ARG;
+    }
+
+    if ((store->active_session_id != 0ULL) && (session_id < store->active_session_id)) {
+        return CQ0D_CTX_ERR_SESSION_REGRESSION;
+    }
+
+    if (heartbeat_ns >= store->collector_last_heartbeat_ns) {
+        store->collector_last_heartbeat_ns = heartbeat_ns;
+    }
+
+    if (heartbeat_ns >= store->source_streams[(uint32_t)source].last_heartbeat_ns) {
+        store->source_streams[(uint32_t)source].last_heartbeat_ns = heartbeat_ns;
+    }
+
     return CQ0D_CTX_OK;
 }
 
@@ -154,9 +294,7 @@ const cq0d_process_context_t *cq0d_context_find_by_lifetime(
 {
     int32_t idx;
 
-    if ((store == NULL) ||
-        (store->struct_size != (uint32_t)sizeof(*store)) ||
-        (store->capacity != CQ0D_MAX_PROCESS_CONTEXTS) ||
+    if (!cq0d_context_store_is_valid(store) ||
         !cq0d_lifetime_id_is_valid(lifetime_id)) {
         return NULL;
     }
@@ -169,15 +307,15 @@ const cq0d_process_context_t *cq0d_context_find_by_lifetime(
     return &store->slots[idx];
 }
 
-cq0d_context_freshness_t cq0d_context_compute_freshness(
+cq0d_context_freshness_t cq0d_context_compute_process_freshness(
     const cq0d_context_store_t *store,
     const cq0d_process_context_t *ctx,
+    uint64_t max_process_idle_ns,
     uint64_t now_ns)
 {
-    uint64_t age_ns;
+    uint64_t idle_age_ns;
 
-    if ((store == NULL) ||
-        (store->struct_size != (uint32_t)sizeof(*store)) ||
+    if (!cq0d_context_store_is_valid(store) ||
         (ctx == NULL) ||
         (ctx->lifecycle_state != CQ0D_PROC_ACTIVE)) {
         return CQ0D_FRESHNESS_MISSING;
@@ -187,18 +325,208 @@ cq0d_context_freshness_t cq0d_context_compute_freshness(
         return CQ0D_FRESHNESS_STALE;
     }
 
-    age_ns = now_ns - ctx->last_event_at_ns;
-    if (age_ns > store->stale_threshold_ns) {
+    /* Idle active processes remain valid unless policy explicitly expires idle time. */
+    if (max_process_idle_ns > 0ULL) {
+        idle_age_ns = now_ns - ctx->last_event_at_ns;
+        if (idle_age_ns > max_process_idle_ns) {
+            return CQ0D_FRESHNESS_STALE;
+        }
+    }
+
+    return CQ0D_FRESHNESS_FRESH;
+}
+
+cq0d_context_freshness_t cq0d_context_compute_collector_freshness(
+    const cq0d_context_store_t *store,
+    cq0d_event_source_t source,
+    uint64_t now_ns)
+{
+    uint64_t ref_hb_ns;
+
+    if (!cq0d_context_store_is_valid(store)) {
+        return CQ0D_FRESHNESS_MISSING;
+    }
+
+    if (cq0d_source_index_valid(source) &&
+        (store->source_streams[(uint32_t)source].last_heartbeat_ns > 0ULL)) {
+        ref_hb_ns = store->source_streams[(uint32_t)source].last_heartbeat_ns;
+        if (store->collector_last_heartbeat_ns > ref_hb_ns) {
+            ref_hb_ns = store->collector_last_heartbeat_ns;
+        }
+    } else {
+        ref_hb_ns = store->collector_last_heartbeat_ns;
+    }
+
+    if (ref_hb_ns == 0ULL) {
+        return CQ0D_FRESHNESS_MISSING;
+    }
+
+    if (now_ns < ref_hb_ns) {
+        return CQ0D_FRESHNESS_STALE;
+    }
+
+    if ((now_ns - ref_hb_ns) > store->collector_stale_threshold_ns) {
         return CQ0D_FRESHNESS_STALE;
     }
 
     return CQ0D_FRESHNESS_FRESH;
 }
 
+cq0d_context_freshness_t cq0d_context_compute_stream_freshness(
+    const cq0d_context_store_t *store,
+    const cq0d_event_t *event,
+    uint64_t now_ns)
+{
+    uint64_t delay_ns;
+
+    if (!cq0d_context_store_is_valid(store) || (event == NULL)) {
+        return CQ0D_FRESHNESS_MISSING;
+    }
+
+    if (now_ns < event->timestamp_ns) {
+        return CQ0D_FRESHNESS_STALE;
+    }
+
+    if (store->max_event_delay_ns > 0ULL) {
+        delay_ns = now_ns - event->timestamp_ns;
+        if (delay_ns > store->max_event_delay_ns) {
+            return CQ0D_FRESHNESS_STALE;
+        }
+    }
+
+    return CQ0D_FRESHNESS_FRESH;
+}
+
+cq0d_context_freshness_t cq0d_context_compute_freshness(
+    const cq0d_context_store_t *store,
+    const cq0d_process_context_t *ctx,
+    uint64_t now_ns)
+{
+    cq0d_context_freshness_t proc_fresh =
+        cq0d_context_compute_process_freshness(store, ctx, 0ULL, now_ns);
+    cq0d_context_freshness_t collector_fresh;
+
+    if (proc_fresh != CQ0D_FRESHNESS_FRESH) {
+        return proc_fresh;
+    }
+
+    collector_fresh = cq0d_context_compute_collector_freshness(store, CQ0D_SOURCE_UNKNOWN, now_ns);
+    if (collector_fresh != CQ0D_FRESHNESS_FRESH) {
+        return collector_fresh;
+    }
+
+    return CQ0D_FRESHNESS_FRESH;
+}
+
+static void cq0d_handle_session_transition(
+    cq0d_context_store_t *store,
+    uint64_t new_session_id)
+{
+    uint32_t i;
+
+    memset(store->source_streams, 0, sizeof(store->source_streams));
+    store->active_session_id = new_session_id;
+    cq0d_sat_inc_u32(&store->session_restart_count);
+    store->stream_telemetry_incomplete = true;
+
+    for (i = 0U; i < store->capacity; ++i) {
+        if (store->slots[i].lifecycle_state == CQ0D_PROC_ACTIVE) {
+            store->slots[i].telemetry_incomplete = true;
+            cq0d_sat_inc_u32(&store->slots[i].telemetry_gap_count);
+        }
+    }
+}
+
+static cq0d_context_status_t cq0d_advance_source_stream(
+    cq0d_context_store_t *store,
+    const cq0d_event_t *event,
+    bool *out_gap_detected,
+    uint64_t *out_missed_delta)
+{
+    cq0d_source_stream_state_t *stream = &store->source_streams[(uint32_t)event->source];
+    uint64_t expected_seq;
+
+    *out_gap_detected = false;
+    *out_missed_delta = 0ULL;
+
+    if (!stream->initialized) {
+        expected_seq = 1ULL;
+        if (event->monotonic_seq > expected_seq) {
+            *out_gap_detected = true;
+            *out_missed_delta = event->monotonic_seq - expected_seq;
+        }
+        return CQ0D_CTX_OK;
+    }
+
+    if (event->monotonic_seq == stream->last_monotonic_seq) {
+        cq0d_sat_inc_u32(&store->duplicate_events_rejected);
+        return CQ0D_CTX_ERR_DUPLICATE_EVENT;
+    }
+
+    if (event->monotonic_seq < stream->last_monotonic_seq) {
+        cq0d_sat_inc_u32(&store->out_of_order_events_rejected);
+        return CQ0D_CTX_ERR_OUT_OF_ORDER_SEQUENCE;
+    }
+
+    if (event->timestamp_ns < stream->last_timestamp_ns) {
+        cq0d_sat_inc_u32(&store->out_of_order_events_rejected);
+        return CQ0D_CTX_ERR_TIMESTAMP_REGRESSION;
+    }
+
+    expected_seq = stream->last_monotonic_seq + 1ULL;
+    if (event->monotonic_seq > expected_seq) {
+        *out_gap_detected = true;
+        *out_missed_delta = event->monotonic_seq - expected_seq;
+    }
+
+    return CQ0D_CTX_OK;
+}
+
+static void cq0d_commit_source_stream(
+    cq0d_context_store_t *store,
+    const cq0d_event_t *event,
+    bool gap_detected,
+    uint64_t missed_delta)
+{
+    cq0d_source_stream_state_t *stream = &store->source_streams[(uint32_t)event->source];
+
+    stream->initialized = true;
+    stream->last_monotonic_seq = event->monotonic_seq;
+    stream->last_timestamp_ns = event->timestamp_ns;
+    stream->last_heartbeat_ns = event->timestamp_ns;
+    if (stream->accepted_count < UINT64_MAX) {
+        stream->accepted_count += 1ULL;
+    }
+
+    if (gap_detected) {
+        stream->has_unexplained_gap = true;
+        if (UINT64_MAX - stream->missed_seq_count >= missed_delta) {
+            stream->missed_seq_count += missed_delta;
+        } else {
+            stream->missed_seq_count = UINT64_MAX;
+        }
+        cq0d_sat_inc_u32(&store->sequence_gap_events);
+        if (UINT64_MAX - store->total_missed_sequences >= missed_delta) {
+            store->total_missed_sequences += missed_delta;
+        } else {
+            store->total_missed_sequences = UINT64_MAX;
+        }
+        store->stream_telemetry_incomplete = true;
+    }
+
+    if (event->timestamp_ns > store->collector_last_heartbeat_ns) {
+        store->collector_last_heartbeat_ns = event->timestamp_ns;
+    }
+
+    cq0d_record_replay_entry(store, event);
+}
+
 static cq0d_context_status_t cq0d_handle_process_create(
     cq0d_context_store_t *store,
     const cq0d_event_t *event,
     uint64_t expected_policy_generation,
+    bool gap_detected,
+    uint64_t missed_delta,
     cq0d_process_context_t *out_snapshot)
 {
     uint32_t i;
@@ -262,7 +590,7 @@ static cq0d_context_status_t cq0d_handle_process_create(
     slot->model_generation = 0ULL;
     cq0d_append_evidence_ref(slot, event->event_id);
 
-    if (cq0d_event_indicates_incomplete_telemetry(event)) {
+    if (cq0d_event_indicates_incomplete_telemetry(event) || gap_detected) {
         slot->telemetry_incomplete = true;
         slot->telemetry_gap_count = 1U;
     }
@@ -272,8 +600,7 @@ static cq0d_context_status_t cq0d_handle_process_create(
     }
 
     store->active_count += 1U;
-    store->global_last_monotonic_seq = event->monotonic_seq;
-    store->global_last_timestamp_ns = event->timestamp_ns;
+    cq0d_commit_source_stream(store, event, gap_detected, missed_delta);
 
     if (out_snapshot != NULL) {
         *out_snapshot = *slot;
@@ -291,12 +618,16 @@ cq0d_context_status_t cq0d_context_ingest_event(
     int32_t slot_idx;
     cq0d_process_context_t *ctx;
     cq0d_process_context_t temp_ctx;
+    cq0d_event_status_t ev_status;
+    cq0d_context_status_t seq_status;
+    bool gap_detected = false;
+    uint64_t missed_delta = 0ULL;
 
-    if ((store == NULL) ||
-        (event == NULL) ||
-        (store->struct_size != (uint32_t)sizeof(*store)) ||
-        (store->capacity != CQ0D_MAX_PROCESS_CONTEXTS) ||
-        (expected_policy_generation == 0ULL)) {
+    if (!cq0d_context_store_is_valid(store)) {
+        return CQ0D_CTX_ERR_CORRUPT_STORE;
+    }
+
+    if ((event == NULL) || (expected_policy_generation == 0ULL)) {
         return CQ0D_CTX_ERR_INVALID_ARG;
     }
 
@@ -304,23 +635,34 @@ cq0d_context_status_t cq0d_context_ingest_event(
         return CQ0D_CTX_ERR_POLICY_GENERATION_MISMATCH;
     }
 
-    if (cq0d_event_validate(event) != CQ0D_EVENT_OK) {
+    ev_status = cq0d_event_validate_with_profile(event, store->profile);
+    if (ev_status == CQ0D_EVENT_ERR_SYNTHETIC_IN_PRODUCTION) {
+        cq0d_sat_inc_u32(&store->synthetic_events_rejected);
+        return CQ0D_CTX_ERR_SYNTHETIC_REJECTED;
+    }
+    if (ev_status != CQ0D_EVENT_OK) {
         return CQ0D_CTX_ERR_INVALID_EVENT;
     }
 
-    if (event->monotonic_seq == store->global_last_monotonic_seq) {
+    /* Enforce monotonic collector session lifecycle. */
+    if (store->active_session_id == 0ULL) {
+        store->active_session_id = event->session_id;
+    } else if (event->session_id < store->active_session_id) {
+        cq0d_sat_inc_u32(&store->out_of_order_events_rejected);
+        return CQ0D_CTX_ERR_SESSION_REGRESSION;
+    } else if (event->session_id > store->active_session_id) {
+        cq0d_handle_session_transition(store, event->session_id);
+    }
+
+    /* Bounded deduplication checks (session_id, source, event_id) even if seq differs. */
+    if (cq0d_is_event_replayed(store, event)) {
         cq0d_sat_inc_u32(&store->duplicate_events_rejected);
         return CQ0D_CTX_ERR_DUPLICATE_EVENT;
     }
 
-    if (event->monotonic_seq < store->global_last_monotonic_seq) {
-        cq0d_sat_inc_u32(&store->out_of_order_events_rejected);
-        return CQ0D_CTX_ERR_OUT_OF_ORDER_SEQUENCE;
-    }
-
-    if (event->timestamp_ns < store->global_last_timestamp_ns) {
-        cq0d_sat_inc_u32(&store->out_of_order_events_rejected);
-        return CQ0D_CTX_ERR_TIMESTAMP_REGRESSION;
+    seq_status = cq0d_advance_source_stream(store, event, &gap_detected, &missed_delta);
+    if (seq_status != CQ0D_CTX_OK) {
+        return seq_status;
     }
 
     if (event->type == CQ0D_EVENT_PROCESS_CREATE) {
@@ -328,6 +670,8 @@ cq0d_context_status_t cq0d_context_ingest_event(
             store,
             event,
             expected_policy_generation,
+            gap_detected,
+            missed_delta,
             out_snapshot);
     }
 
@@ -415,15 +759,14 @@ cq0d_context_status_t cq0d_context_ingest_event(
     temp_ctx.observed_coverage_flags |= event->coverage_flags;
     cq0d_append_evidence_ref(&temp_ctx, event->event_id);
 
-    if (cq0d_event_indicates_incomplete_telemetry(event)) {
+    if (cq0d_event_indicates_incomplete_telemetry(event) || gap_detected) {
         if (!cq0d_checked_inc_u32(&temp_ctx.telemetry_gap_count)) {
             return CQ0D_CTX_ERR_COUNTER_OVERFLOW;
         }
         temp_ctx.telemetry_incomplete = true;
     }
 
-    store->global_last_monotonic_seq = event->monotonic_seq;
-    store->global_last_timestamp_ns = event->timestamp_ns;
+    cq0d_commit_source_stream(store, event, gap_detected, missed_delta);
 
     if (event->type == CQ0D_EVENT_PROCESS_EXIT) {
         if (out_snapshot != NULL) {

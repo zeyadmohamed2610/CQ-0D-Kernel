@@ -2,6 +2,35 @@
 
 #include <string.h>
 
+static bool cq0d_policy_bool_valid(const bool *flag)
+{
+    const uint8_t raw = *((const uint8_t *)flag);
+    return (raw == 0U) || (raw == 1U);
+}
+
+static bool cq0d_policy_is_valid(const cq0d_hard_policy_t *policy)
+{
+    if (policy == NULL) {
+        return false;
+    }
+
+    if ((policy->struct_size != (uint32_t)sizeof(*policy)) ||
+        (policy->policy_generation == 0ULL) ||
+        (policy->taint_mode < CQ0D_TAINT_MODE_STICKY_LIFETIME) ||
+        (policy->taint_mode > CQ0D_TAINT_MODE_HYBRID_FLOOR_STICKY) ||
+        (policy->padding[0] != 0U)) {
+        return false;
+    }
+
+    return cq0d_policy_bool_valid(&policy->deny_blocklisted_destinations) &&
+           cq0d_policy_bool_valid(&policy->deny_protected_secret_unsigned_external) &&
+           cq0d_policy_bool_valid(&policy->deny_system_critical_modification) &&
+           cq0d_policy_bool_valid(&policy->abstain_on_stale_or_missing_context) &&
+           cq0d_policy_bool_valid(&policy->abstain_on_incomplete_telemetry) &&
+           cq0d_policy_bool_valid(&policy->abstain_on_expired_taint) &&
+           cq0d_policy_bool_valid(&policy->abstain_on_replay_truncation);
+}
+
 static bool cq0d_has_unsupported_coverage(uint32_t coverage_flags)
 {
     const uint32_t unsupported_mask =
@@ -12,7 +41,10 @@ static bool cq0d_has_unsupported_coverage(uint32_t coverage_flags)
     return (coverage_flags & unsupported_mask) != 0U;
 }
 
-static bool cq0d_has_telemetry_gap(const cq0d_event_t *event, const cq0d_process_context_t *ctx)
+static bool cq0d_has_telemetry_gap(
+    const cq0d_event_t *event,
+    const cq0d_context_store_t *store,
+    const cq0d_process_context_t *ctx)
 {
     const uint32_t gap_mask =
         CQ0D_EVIDENCE_TELEMETRY_GAP | CQ0D_EVIDENCE_TRUNCATED_METADATA;
@@ -22,6 +54,10 @@ static bool cq0d_has_telemetry_gap(const cq0d_event_t *event, const cq0d_process
     }
 
     if (event->context_presence != CQ0D_PRESENCE_PRESENT) {
+        return true;
+    }
+
+    if ((store != NULL) && store->stream_telemetry_incomplete) {
         return true;
     }
 
@@ -39,6 +75,25 @@ static bool cq0d_is_protected_taint_class(cq0d_resource_class_t resource_class)
            (resource_class == CQ0D_RESOURCE_SYSTEM_CRITICAL);
 }
 
+static cq0d_enforcement_outcome_t cq0d_compute_enforcement_outcome(
+    cq0d_decision_mode_t mode,
+    cq0d_action_t proposed_action)
+{
+    if (proposed_action == CQ0D_ACTION_ABSTAIN) {
+        return CQ0D_OUTCOME_FAIL_SAFE_ABSTAIN;
+    }
+
+    if (mode == CQ0D_MODE_AUDIT_ONLY) {
+        return CQ0D_OUTCOME_NOT_ENFORCED_AUDIT_ONLY;
+    }
+
+    if (mode == CQ0D_MODE_SHADOW) {
+        return CQ0D_OUTCOME_NOT_ENFORCED_SHADOW;
+    }
+
+    return CQ0D_OUTCOME_INVALID;
+}
+
 static void cq0d_collect_result_evidence(
     cq0d_decision_result_t *result,
     const cq0d_event_t *event,
@@ -47,35 +102,34 @@ static void cq0d_collect_result_evidence(
     uint32_t count = 0U;
     uint32_t i;
 
-    if ((ctx != NULL) && (ctx->taint_origin_event_id != 0ULL)) {
-        result->evidence_refs[count++] = ctx->taint_origin_event_id;
-    }
+    if (ctx != NULL) {
+        uint32_t bounded_refs = ctx->evidence_ref_count;
+        if (bounded_refs > CQ0D_MAX_EVIDENCE_REFS) {
+            bounded_refs = CQ0D_MAX_EVIDENCE_REFS;
+        }
 
-    if ((event != NULL) && (event->event_id != 0ULL)) {
-        bool already_added = (count > 0U) && (result->evidence_refs[0] == event->event_id);
-        if (!already_added && (count < CQ0D_MAX_EVIDENCE_REFS)) {
-            result->evidence_refs[count++] = event->event_id;
+        result->taint_origin_event_id = ctx->taint_origin_event_id;
+        result->evidence_history_truncated = ctx->evidence_history_truncated;
+        result->discarded_evidence_ref_count = ctx->evidence_refs_discarded;
+
+        for (i = 0U; (i < bounded_refs) && (count < CQ0D_MAX_EVIDENCE_REFS); ++i) {
+            uint64_t ref = ctx->evidence_refs[i];
+            if (ref != 0ULL) {
+                result->evidence_refs[count++] = ref;
+            }
         }
     }
 
-    if (ctx != NULL) {
-        for (i = 0U; (i < ctx->evidence_ref_count) && (count < CQ0D_MAX_EVIDENCE_REFS); ++i) {
-            uint64_t ref = ctx->evidence_refs[i];
-            uint32_t j;
-            bool duplicate = false;
-
-            if (ref == 0ULL) {
-                continue;
+    if ((event != NULL) && (event->event_id != 0ULL) && (count < CQ0D_MAX_EVIDENCE_REFS)) {
+        bool already_present = false;
+        for (i = 0U; i < count; ++i) {
+            if (result->evidence_refs[i] == event->event_id) {
+                already_present = true;
+                break;
             }
-            for (j = 0U; j < count; ++j) {
-                if (result->evidence_refs[j] == ref) {
-                    duplicate = true;
-                    break;
-                }
-            }
-            if (!duplicate) {
-                result->evidence_refs[count++] = ref;
-            }
+        }
+        if (!already_present) {
+            result->evidence_refs[count++] = event->event_id;
         }
     }
 
@@ -91,7 +145,7 @@ cq0d_floor_eval_t cq0d_eval_hard_policy_floor(
     eval.verdict = CQ0D_FLOOR_PASS_TO_BEHAVIOR;
     eval.reason_code = CQ0D_REASON_INVALID;
 
-    if ((event == NULL) || (policy == NULL)) {
+    if ((event == NULL) || !cq0d_policy_is_valid(policy)) {
         return eval;
     }
 
@@ -114,7 +168,13 @@ cq0d_floor_eval_t cq0d_eval_hard_policy_floor(
         return eval;
     }
 
+    /*
+     * Sticky floor secret rule applies only in STICKY_LIFETIME or HYBRID_FLOOR_STICKY;
+     * TIME_WINDOW_BOUNDED routes unsigned secret taint through time-window evaluation.
+     */
     if (policy->deny_protected_secret_unsigned_external &&
+        ((policy->taint_mode == CQ0D_TAINT_MODE_STICKY_LIFETIME) ||
+         (policy->taint_mode == CQ0D_TAINT_MODE_HYBRID_FLOOR_STICKY)) &&
         (ctx != NULL) &&
         ((event->type == CQ0D_EVENT_CONNECTION_ATTEMPT) ||
          (event->type == CQ0D_EVENT_CONNECTION_AUTHORIZED)) &&
@@ -149,12 +209,13 @@ cq0d_behavior_eval_t cq0d_eval_behavioral_state(
     cq0d_behavior_eval_t eval;
     eval.signal = CQ0D_BEHAVIOR_BENIGN;
     eval.reason_code = CQ0D_REASON_ALLOW_BASELINE_OBSERVATION;
-    eval.confidence_bps = 9000U;
-    eval.reserved = 0U;
+    eval.certainty_class = CQ0D_CERTAINTY_DETERMINISTIC_BEHAVIOR_RULE;
+    eval.confidence_bps = 10000U;
 
-    if ((event == NULL) || (ctx == NULL) || (policy == NULL)) {
+    if ((event == NULL) || (ctx == NULL) || !cq0d_policy_is_valid(policy)) {
         eval.signal = CQ0D_BEHAVIOR_UNCERTAIN_NEEDS_CONTEXT;
         eval.reason_code = CQ0D_REASON_ABSTAIN_MISSING_CONTEXT;
+        eval.certainty_class = CQ0D_CERTAINTY_UNCERTAIN_OR_DEGRADED;
         eval.confidence_bps = 0U;
         return eval;
     }
@@ -167,10 +228,19 @@ cq0d_behavior_eval_t cq0d_eval_behavioral_state(
             (event->network.dest_class == CQ0D_DEST_UNAPPROVED_EXTERNAL)) {
             uint64_t elapsed_ns;
 
+            if (policy->taint_mode == CQ0D_TAINT_MODE_STICKY_LIFETIME) {
+                eval.signal = CQ0D_BEHAVIOR_EXFIL_PATTERN;
+                eval.reason_code = CQ0D_REASON_DENY_BEHAVIOR_TAINT_TO_UNAPPROVED_NET;
+                eval.certainty_class = CQ0D_CERTAINTY_DETERMINISTIC_BEHAVIOR_RULE;
+                eval.confidence_bps = 10000U;
+                return eval;
+            }
+
             if (eval_now_ns < ctx->last_protected_read_ns) {
                 eval.signal = CQ0D_BEHAVIOR_UNCERTAIN_NEEDS_CONTEXT;
                 eval.reason_code = CQ0D_REASON_ABSTAIN_STALE_CONTEXT;
-                eval.confidence_bps = 3000U;
+                eval.certainty_class = CQ0D_CERTAINTY_UNCERTAIN_OR_DEGRADED;
+                eval.confidence_bps = 0U;
                 return eval;
             }
 
@@ -178,13 +248,22 @@ cq0d_behavior_eval_t cq0d_eval_behavioral_state(
             if (elapsed_ns <= policy->read_exfil_window_ns) {
                 eval.signal = CQ0D_BEHAVIOR_EXFIL_PATTERN;
                 eval.reason_code = CQ0D_REASON_DENY_BEHAVIOR_TAINT_TO_UNAPPROVED_NET;
-                eval.confidence_bps = 8500U;
+                eval.certainty_class = CQ0D_CERTAINTY_DETERMINISTIC_BEHAVIOR_RULE;
+                eval.confidence_bps = 10000U;
                 return eval;
             }
 
-            eval.signal = CQ0D_BEHAVIOR_UNCERTAIN_NEEDS_CONTEXT;
-            eval.reason_code = CQ0D_REASON_ABSTAIN_OUTSIDE_BEHAVIOR_WINDOW;
-            eval.confidence_bps = 4500U;
+            if (policy->abstain_on_expired_taint) {
+                eval.signal = CQ0D_BEHAVIOR_UNCERTAIN_NEEDS_CONTEXT;
+                eval.reason_code = CQ0D_REASON_ABSTAIN_TAINT_WINDOW_EXPIRED;
+                eval.certainty_class = CQ0D_CERTAINTY_UNCERTAIN_OR_DEGRADED;
+                eval.confidence_bps = 0U;
+            } else {
+                eval.signal = CQ0D_BEHAVIOR_BENIGN;
+                eval.reason_code = CQ0D_REASON_ALLOW_POST_TAINT_WINDOW_EXPIRED;
+                eval.certainty_class = CQ0D_CERTAINTY_DETERMINISTIC_BEHAVIOR_RULE;
+                eval.confidence_bps = 10000U;
+            }
             return eval;
         }
 
@@ -193,7 +272,8 @@ cq0d_behavior_eval_t cq0d_eval_behavioral_state(
             (ctx->protected_read_success_count == 0U)) {
             eval.signal = CQ0D_BEHAVIOR_BENIGN;
             eval.reason_code = CQ0D_REASON_ALLOW_OPEN_WITHOUT_READ_EVIDENCE;
-            eval.confidence_bps = 9200U;
+            eval.certainty_class = CQ0D_CERTAINTY_DETERMINISTIC_BEHAVIOR_RULE;
+            eval.confidence_bps = 10000U;
             return eval;
         }
     }
@@ -201,12 +281,34 @@ cq0d_behavior_eval_t cq0d_eval_behavioral_state(
     return eval;
 }
 
+static void cq0d_finalize_result(
+    cq0d_decision_result_t *out_result,
+    cq0d_action_t proposed_action,
+    cq0d_reason_code_t reason_code,
+    cq0d_certainty_class_t certainty_class,
+    uint32_t confidence_bps,
+    const cq0d_event_t *event,
+    const cq0d_process_context_t *ctx)
+{
+    out_result->proposed_action = proposed_action;
+    out_result->action = proposed_action;
+    out_result->enforcement_outcome = cq0d_compute_enforcement_outcome(
+        out_result->decision_mode,
+        proposed_action);
+    out_result->reason_code = reason_code;
+    out_result->certainty_class = certainty_class;
+    out_result->confidence_bps = confidence_bps;
+    out_result->confidence_is_calibrated = false;
+    out_result->would_enforce_in_active_mode = (proposed_action == CQ0D_ACTION_DENY);
+    cq0d_collect_result_evidence(out_result, event, ctx);
+}
+
 cq0d_decision_status_t cq0d_decision_evaluate(
     const cq0d_decision_request_t *request,
     cq0d_decision_result_t *out_result)
 {
     const cq0d_process_context_t *ctx;
-    cq0d_context_freshness_t freshness;
+    cq0d_event_status_t ev_status;
     cq0d_floor_eval_t floor_eval;
     cq0d_behavior_eval_t behavior_eval;
     bool incomplete_telemetry;
@@ -215,10 +317,7 @@ cq0d_decision_status_t cq0d_decision_evaluate(
     if ((request == NULL) ||
         (out_result == NULL) ||
         (request->struct_size != (uint32_t)sizeof(*request)) ||
-        (request->store == NULL) ||
-        (request->store->struct_size != (uint32_t)sizeof(*request->store)) ||
-        (request->policy == NULL) ||
-        (request->policy->struct_size != (uint32_t)sizeof(*request->policy))) {
+        (request->reserved != 0U)) {
         return CQ0D_DECISION_ERR_INVALID_ARG;
     }
 
@@ -227,8 +326,18 @@ cq0d_decision_status_t cq0d_decision_evaluate(
         return CQ0D_DECISION_ERR_UNSUPPORTED_MODE;
     }
 
-    if (request->policy->policy_generation == 0ULL) {
+    if (!cq0d_policy_is_valid(request->policy)) {
         return CQ0D_DECISION_ERR_INVALID_POLICY;
+    }
+
+    if (!cq0d_context_store_is_valid(request->store)) {
+        return CQ0D_DECISION_ERR_CORRUPT_STORE;
+    }
+
+    if (((request->profile != CQ0D_PROFILE_PRODUCTION) &&
+         (request->profile != CQ0D_PROFILE_SYNTHETIC_TEST)) ||
+        (request->profile != request->store->profile)) {
+        return CQ0D_DECISION_ERR_PROFILE_MISMATCH;
     }
 
     memset(out_result, 0, sizeof(*out_result));
@@ -238,13 +347,27 @@ cq0d_decision_status_t cq0d_decision_evaluate(
     out_result->model_generation = 0ULL;
     out_result->evaluation_duration_ns = request->evaluation_duration_ns;
     out_result->context_freshness = CQ0D_FRESHNESS_MISSING;
+    out_result->process_freshness = CQ0D_FRESHNESS_MISSING;
+    out_result->collector_freshness = CQ0D_FRESHNESS_MISSING;
+    out_result->stream_freshness = CQ0D_FRESHNESS_MISSING;
+    out_result->is_synthetic_evaluation =
+        (request->profile == CQ0D_PROFILE_SYNTHETIC_TEST) ||
+        cq0d_event_is_synthetic(request->event);
 
-    if (cq0d_event_validate(request->event) != CQ0D_EVENT_OK) {
-        out_result->action = CQ0D_ACTION_ABSTAIN;
-        out_result->reason_code = CQ0D_REASON_ABSTAIN_CORRUPT_OR_INVALID_INPUT;
+    ev_status = cq0d_event_validate_with_profile(request->event, request->profile);
+    if (ev_status != CQ0D_EVENT_OK) {
         out_result->enforcement_point = CQ0D_ENFORCE_NONE;
-        out_result->confidence_bps = 0U;
         out_result->context_telemetry_incomplete = true;
+        cq0d_finalize_result(
+            out_result,
+            CQ0D_ACTION_ABSTAIN,
+            (ev_status == CQ0D_EVENT_ERR_SYNTHETIC_IN_PRODUCTION)
+                ? CQ0D_REASON_ABSTAIN_SYNTHETIC_EVENT_IN_PROD
+                : CQ0D_REASON_ABSTAIN_CORRUPT_OR_INVALID_INPUT,
+            CQ0D_CERTAINTY_UNCERTAIN_OR_DEGRADED,
+            0U,
+            NULL,
+            NULL);
         return CQ0D_DECISION_OK;
     }
 
@@ -252,79 +375,157 @@ cq0d_decision_status_t cq0d_decision_evaluate(
 
     if ((request->policy_generation != request->policy->policy_generation) ||
         (request->policy_generation != request->store->active_policy_generation)) {
-        out_result->action = CQ0D_ACTION_ABSTAIN;
-        out_result->reason_code = CQ0D_REASON_ABSTAIN_POLICY_GENERATION_MISMATCH;
-        out_result->confidence_bps = 0U;
         out_result->context_telemetry_incomplete = true;
-        cq0d_collect_result_evidence(out_result, request->event, NULL);
+        cq0d_finalize_result(
+            out_result,
+            CQ0D_ACTION_ABSTAIN,
+            CQ0D_REASON_ABSTAIN_POLICY_GENERATION_MISMATCH,
+            CQ0D_CERTAINTY_UNCERTAIN_OR_DEGRADED,
+            0U,
+            request->event,
+            NULL);
         return CQ0D_DECISION_OK;
     }
 
     ctx = cq0d_context_find_by_lifetime(request->store, &request->event->process_id);
-    freshness = cq0d_context_compute_freshness(request->store, ctx, request->eval_now_ns);
-    out_result->context_freshness = freshness;
+    out_result->process_freshness = cq0d_context_compute_process_freshness(
+        request->store,
+        ctx,
+        request->policy->max_process_idle_ns,
+        request->eval_now_ns);
+    out_result->collector_freshness = cq0d_context_compute_collector_freshness(
+        request->store,
+        request->event->source,
+        request->eval_now_ns);
+    out_result->stream_freshness = cq0d_context_compute_stream_freshness(
+        request->store,
+        request->event,
+        request->eval_now_ns);
 
-    incomplete_telemetry = cq0d_has_telemetry_gap(request->event, ctx);
+    if (out_result->process_freshness == CQ0D_FRESHNESS_MISSING) {
+        out_result->context_freshness = CQ0D_FRESHNESS_MISSING;
+    } else if ((out_result->process_freshness == CQ0D_FRESHNESS_STALE) ||
+               (out_result->collector_freshness != CQ0D_FRESHNESS_FRESH) ||
+               (out_result->stream_freshness != CQ0D_FRESHNESS_FRESH)) {
+        out_result->context_freshness = CQ0D_FRESHNESS_STALE;
+    } else {
+        out_result->context_freshness = CQ0D_FRESHNESS_FRESH;
+    }
+
+    incomplete_telemetry = cq0d_has_telemetry_gap(request->event, request->store, ctx);
     unsupported_coverage = cq0d_has_unsupported_coverage(
         request->event->coverage_flags | ((ctx != NULL) ? ctx->observed_coverage_flags : 0U));
-    out_result->context_telemetry_incomplete = incomplete_telemetry || unsupported_coverage;
+    out_result->context_telemetry_incomplete =
+        incomplete_telemetry ||
+        unsupported_coverage ||
+        (request->policy->abstain_on_replay_truncation &&
+         request->store->replay_history_truncated);
 
     /* Layer 1: Deterministic Hard Policy Floor. */
     floor_eval = cq0d_eval_hard_policy_floor(request->event, ctx, request->policy);
     if (floor_eval.verdict == CQ0D_FLOOR_DENY) {
-        out_result->action = CQ0D_ACTION_DENY;
-        out_result->reason_code = floor_eval.reason_code;
-        out_result->confidence_bps = 10000U;
-        out_result->would_enforce_in_active_mode = true;
-        cq0d_collect_result_evidence(out_result, request->event, ctx);
+        cq0d_finalize_result(
+            out_result,
+            CQ0D_ACTION_DENY,
+            floor_eval.reason_code,
+            CQ0D_CERTAINTY_DETERMINISTIC_HARD_RULE,
+            10000U,
+            request->event,
+            ctx);
         return CQ0D_DECISION_OK;
     }
 
-    /* Layer 3 safety gates: missing, stale, or incomplete state yields ABSTAIN, never ALLOW. */
-    if ((freshness == CQ0D_FRESHNESS_MISSING) &&
+    /* Layer 3 safety gates: missing/stale/delayed/incomplete yields ABSTAIN, never ALLOW. */
+    if ((out_result->process_freshness == CQ0D_FRESHNESS_MISSING) &&
         request->policy->abstain_on_stale_or_missing_context) {
-        out_result->action = CQ0D_ACTION_ABSTAIN;
-        out_result->reason_code = CQ0D_REASON_ABSTAIN_MISSING_CONTEXT;
-        out_result->confidence_bps = 0U;
         out_result->context_telemetry_incomplete = true;
-        cq0d_collect_result_evidence(out_result, request->event, NULL);
+        cq0d_finalize_result(
+            out_result,
+            CQ0D_ACTION_ABSTAIN,
+            CQ0D_REASON_ABSTAIN_MISSING_CONTEXT,
+            CQ0D_CERTAINTY_UNCERTAIN_OR_DEGRADED,
+            0U,
+            request->event,
+            NULL);
         return CQ0D_DECISION_OK;
     }
 
-    if ((freshness == CQ0D_FRESHNESS_STALE) &&
+    if ((out_result->stream_freshness != CQ0D_FRESHNESS_FRESH) &&
         request->policy->abstain_on_stale_or_missing_context) {
-        out_result->action = CQ0D_ACTION_ABSTAIN;
-        out_result->reason_code = CQ0D_REASON_ABSTAIN_STALE_CONTEXT;
-        out_result->confidence_bps = 2500U;
-        cq0d_collect_result_evidence(out_result, request->event, ctx);
+        cq0d_finalize_result(
+            out_result,
+            CQ0D_ACTION_ABSTAIN,
+            CQ0D_REASON_ABSTAIN_DELAYED_EVENT_STREAM,
+            CQ0D_CERTAINTY_UNCERTAIN_OR_DEGRADED,
+            0U,
+            request->event,
+            ctx);
+        return CQ0D_DECISION_OK;
+    }
+
+    if ((out_result->collector_freshness != CQ0D_FRESHNESS_FRESH) &&
+        request->policy->abstain_on_stale_or_missing_context) {
+        cq0d_finalize_result(
+            out_result,
+            CQ0D_ACTION_ABSTAIN,
+            CQ0D_REASON_ABSTAIN_STALE_COLLECTOR,
+            CQ0D_CERTAINTY_UNCERTAIN_OR_DEGRADED,
+            0U,
+            request->event,
+            ctx);
+        return CQ0D_DECISION_OK;
+    }
+
+    if ((out_result->process_freshness == CQ0D_FRESHNESS_STALE) &&
+        request->policy->abstain_on_stale_or_missing_context) {
+        cq0d_finalize_result(
+            out_result,
+            CQ0D_ACTION_ABSTAIN,
+            CQ0D_REASON_ABSTAIN_STALE_CONTEXT,
+            CQ0D_CERTAINTY_UNCERTAIN_OR_DEGRADED,
+            0U,
+            request->event,
+            ctx);
         return CQ0D_DECISION_OK;
     }
 
     if (unsupported_coverage && request->policy->abstain_on_incomplete_telemetry) {
-        out_result->action = CQ0D_ACTION_ABSTAIN;
-        out_result->reason_code = CQ0D_REASON_ABSTAIN_UNSUPPORTED_COVERAGE;
-        out_result->confidence_bps = 2000U;
-        cq0d_collect_result_evidence(out_result, request->event, ctx);
+        cq0d_finalize_result(
+            out_result,
+            CQ0D_ACTION_ABSTAIN,
+            CQ0D_REASON_ABSTAIN_UNSUPPORTED_COVERAGE,
+            CQ0D_CERTAINTY_UNCERTAIN_OR_DEGRADED,
+            0U,
+            request->event,
+            ctx);
         return CQ0D_DECISION_OK;
     }
 
-    if (incomplete_telemetry && request->policy->abstain_on_incomplete_telemetry) {
-        out_result->action = CQ0D_ACTION_ABSTAIN;
-        out_result->reason_code = CQ0D_REASON_ABSTAIN_INCOMPLETE_TELEMETRY;
-        out_result->confidence_bps = 2000U;
-        cq0d_collect_result_evidence(out_result, request->event, ctx);
+    if (out_result->context_telemetry_incomplete && request->policy->abstain_on_incomplete_telemetry) {
+        cq0d_finalize_result(
+            out_result,
+            CQ0D_ACTION_ABSTAIN,
+            CQ0D_REASON_ABSTAIN_INCOMPLETE_TELEMETRY,
+            CQ0D_CERTAINTY_UNCERTAIN_OR_DEGRADED,
+            0U,
+            request->event,
+            ctx);
         return CQ0D_DECISION_OK;
     }
 
     if (floor_eval.verdict == CQ0D_FLOOR_ALLOW) {
-        out_result->action = CQ0D_ACTION_ALLOW;
-        out_result->reason_code = floor_eval.reason_code;
-        out_result->confidence_bps = 10000U;
-        cq0d_collect_result_evidence(out_result, request->event, ctx);
+        cq0d_finalize_result(
+            out_result,
+            CQ0D_ACTION_ALLOW,
+            floor_eval.reason_code,
+            CQ0D_CERTAINTY_DETERMINISTIC_HARD_RULE,
+            10000U,
+            request->event,
+            ctx);
         return CQ0D_DECISION_OK;
     }
 
-    /* Layer 2: Deterministic Behavioral State Evaluation (no model weights in Stage B1). */
+    /* Layer 2: Deterministic Behavioral State Evaluation (no model weights in Stage B1.1). */
     behavior_eval = cq0d_eval_behavioral_state(
         request->event,
         ctx,
@@ -333,20 +534,33 @@ cq0d_decision_status_t cq0d_decision_evaluate(
 
     /* Layer 3: Arbiter resolution into ALLOW | DENY | ABSTAIN. */
     if (behavior_eval.signal == CQ0D_BEHAVIOR_EXFIL_PATTERN) {
-        out_result->action = CQ0D_ACTION_DENY;
-        out_result->reason_code = behavior_eval.reason_code;
-        out_result->confidence_bps = behavior_eval.confidence_bps;
-        out_result->would_enforce_in_active_mode = true;
+        cq0d_finalize_result(
+            out_result,
+            CQ0D_ACTION_DENY,
+            behavior_eval.reason_code,
+            behavior_eval.certainty_class,
+            behavior_eval.confidence_bps,
+            request->event,
+            ctx);
     } else if (behavior_eval.signal == CQ0D_BEHAVIOR_UNCERTAIN_NEEDS_CONTEXT) {
-        out_result->action = CQ0D_ACTION_ABSTAIN;
-        out_result->reason_code = behavior_eval.reason_code;
-        out_result->confidence_bps = behavior_eval.confidence_bps;
+        cq0d_finalize_result(
+            out_result,
+            CQ0D_ACTION_ABSTAIN,
+            behavior_eval.reason_code,
+            behavior_eval.certainty_class,
+            behavior_eval.confidence_bps,
+            request->event,
+            ctx);
     } else {
-        out_result->action = CQ0D_ACTION_ALLOW;
-        out_result->reason_code = behavior_eval.reason_code;
-        out_result->confidence_bps = behavior_eval.confidence_bps;
+        cq0d_finalize_result(
+            out_result,
+            CQ0D_ACTION_ALLOW,
+            behavior_eval.reason_code,
+            behavior_eval.certainty_class,
+            behavior_eval.confidence_bps,
+            request->event,
+            ctx);
     }
 
-    cq0d_collect_result_evidence(out_result, request->event, ctx);
     return CQ0D_DECISION_OK;
 }
