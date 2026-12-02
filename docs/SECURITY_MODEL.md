@@ -1,8 +1,10 @@
-# CQ-0D Security Model — Milestone 001
+# CQ-0D Security Model — Milestone 001 / Milestone 002 Baseline
 
 ## Security Objectives
 
-`CQ0DCore` establishes a minimal-attack-surface kernel control channel compatible with Windows 11 x64 security baselines, including Virtualization-Based Security (VBS), Hypervisor-Protected Code Integrity (HVCI), Windows Driver Verifier, and Hardware Lab Kit (HLK) requirements.
+`CQ0DCore` establishes a minimal-attack-surface kernel control channel aligned with Windows 11 x64 security baselines, including Virtualization-Based Security (VBS), Hypervisor-Protected Code Integrity (HVCI), Windows Driver Verifier, and Hardware Lab Kit (HLK) preparation.
+
+> **Verification Scope:** Controls documented below are **Source-reviewed**, **Build-verified**, and **Static-analysis-verified** (`cl.exe /analyze`, `ApiValidator.exe`, `dumpbin /headers`). Runtime enforcement in a live HVCI + Driver Verifier Windows 11 guest remains **Planned / Not yet tested**.
 
 ## 1. Access Control & Device Hardening
 
@@ -14,12 +16,14 @@
 - **Namespace Traversal Hardening:** `FILE_DEVICE_SECURE_OPEN` is set via `WdfDeviceInitSetCharacteristics`, ensuring the I/O Manager enforces the device DACL on relative paths beneath `\Device\CQ0DCore`.
 - **IOCTL Access Bit:** `IOCTL_CQ0D_QUERY_STATUS` specifies `FILE_READ_ACCESS` rather than `FILE_ANY_ACCESS`.
 
-## 2. HVCI & Memory Safety
+## 2. HVCI & Memory Safety (`Source-reviewed`, `Build-verified`, `Static-analysis-verified`)
 
 - **NX Pool Opt-In:** `POOL_NX_OPTIN=1` is defined at compile time and `ExInitializeDriverRuntime(DrvRtPoolNxOptIn)` is invoked as the first call in `DriverEntry`.
 - **No W+X Memory:** No executable pool allocations, dynamic code generation, JIT emission, or self-modifying code exist in `CQ0DCore`.
 - **No Unbounded Allocations:** `CQ0DCore` performs no dynamic `ExAllocatePool*` calls in IOCTL handlers. `METHOD_BUFFERED` output buffer sizes are capped at `CQ0D_MAX_IOCTL_OUTPUT_SIZE` (4096 bytes) before processing.
 - **Compiler Mitigations:** Both kernel and user-mode projects enable `/W4 /WX`, `/guard:cf` (Control Flow Guard), `/sdl`, and Spectre mitigation (`/Qspectre` via `<SpectreMitigation>Spectre</SpectreMitigation>` on the driver).
+- **Verified PE Header Characteristics (`dumpbin /headers`):** Both `Debug|x64` and `Release|x64` builds of `CQ0DCore.sys` exhibit `1000` (`0x1000`) section alignment and `4160` (`0x4160`) DLL characteristics (`High Entropy Virtual Addresses`, `Dynamic base`, `NX compatible`, `Control Flow Guard`), with zero `W+X` sections.
+- **Deferred `/INTEGRITYCHECK` (`0x0080`):** `CQ0DCore.vcxproj` intentionally omits `/INTEGRITYCHECK` (`IMAGE_DLLCHARACTERISTICS_FORCE_INTEGRITY`, `0x0080`) for the Milestone 001/002 control-only driver (`CQ0DCore.sys` PE flags are `0x4160`, not `0x41E0`). Enabling `/INTEGRITYCHECK` will be required before future milestones register process/object notification callbacks (`PsSetCreateProcessNotifyRoutineEx` / `ObRegisterCallbacks`).
 
 ## 3. Input Validation & IOCTL Discipline
 

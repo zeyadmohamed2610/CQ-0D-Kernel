@@ -1,10 +1,12 @@
 # CQ-0D Milestone 002 — Controlled Runtime Validation Preparation
 
-> **Operational Status:** Preparation only. No VM has been created, and `CQ0DCore.sys` has **not** been signed, installed, or loaded on the primary host or in any VM.
+> **Operational Status:**
+> - **Driver Deployment (`Guest-runtime-verified: None`):** `CQ0DCore.sys` has **not** been signed, installed, or loaded on the primary host or in any VM.
+> - **VM Lab State (`Provisioned / Guest OS Incomplete`):** Hyper-V VM `CQ0D-Win11-Test` **has been provisioned** under `D:\VMs\CQ0D-Win11-Test` (`4096 MB` static RAM, `80 GB` dynamic VHDX currently `4,194,304` bytes, vTPM/local key protector configured). The VM is currently **Off**, Windows 11 guest OS installation is **incomplete**, and `CQ-0D_Recurrent_Kernel_Decision_Engine_Architecture_Feasibility_Spec_v0.1.md` §12 records unresolved lab startup/storage blockers (`Hyper-V Event 3030` 4096 MB allocation failure and `VMMS Event 16410` `0x80070015`).
 
 ---
 
-## Phase A — Detailed Source Review
+## Phase A — Detailed Source Review (`Source-reviewed`)
 
 Reviewed files:
 - `kernel/CQ0DCore/Driver.c`, `Driver.h`, `Device.c`, `Queue.c`, `Ioctl.c`, `Protocol.h`, `CQ0DCore.vcxproj`
@@ -28,7 +30,7 @@ No kernel driver source defects were found.
 
 ---
 
-## Phase B — Test Package & Signing Preparation (Isolated VM Only)
+## Phase B — Test Package & Signing Preparation (`Planned / Not yet tested` — Isolated VM Only)
 
 > **Strict Host Isolation Rule:** Keep all certificate generation, private keys, trust-store installation, `TESTSIGNING` changes, and driver signing **strictly inside the isolated VM**. Never generate or install test certificates on the primary host, never change the primary host's BCD or Secure Boot settings, and keep `<SignMode>Off</SignMode>` in `CQ0DCore.vcxproj`.
 
@@ -137,9 +139,9 @@ Do **not** rely on Windows Event Viewer for `DbgPrintEx` output (`KdPrintEx` emi
 | Host Resource | Observed Value | Assessment |
 |---|---|---|
 | **CPU** | AMD Ryzen 5 9600X (`VirtualizationFirmwareEnabled = True`) | Supports Hyper-V |
-| **Host RAM** | `15.11 GB` total | Sufficient for 1 test VM with `4096 MB` static RAM |
-| **Drive `C:` Free Space** | `14.39 GB` free (`536.23 GB` total) | **Insufficient** for Windows 11 VM + dumps + snapshots |
-| **Drive `D:` Free Space** | `96.32 GB` free (`101.22 GB` total) | **Ready** — store all VM files, VHDX, and checkpoints under `D:\VMs\CQ0D-Win11-Test` |
+| **Host RAM** | `15.11 GB` total (`2.57 GB` free in current check) | Constrained under active desktop load; Spec v0.1 §12 records Hyper-V `Event 3030` failure allocating `4096 MB` |
+| **Drive `C:` Free Space** | `22.09 GB` free | **Insufficient** for Windows 11 VM + dumps + snapshots |
+| **Drive `D:` Free Space** | `384.59 GB` free (`393.24 GB` total) | **Ready** — VM artifacts stored under `D:\VMs\CQ0D-Win11-Test` |
 | **Hyper-V (`vmms`)** | `Running` (`Automatic`) | **Available** (requires elevated Administrator PowerShell to provision/manage VMs) |
 | **Debugger Tools** | `windbg.exe` & `kd.exe` in `Windows Kits\10\Debuggers\x64\` | Ready for KDNET debugging |
 
@@ -149,18 +151,18 @@ Do **not** rely on Windows Event Viewer for `DbgPrintEx` output (`KdPrintEx` emi
 - **Generation & Version:** Hyper-V Generation 2, configuration version selected from `Get-VMHostSupportedVersion`
 - **CPU:** `2` vCPUs; **do not** expose nested virtualization extensions (`ExposeVirtualizationExtensions` stays `False`). Generation 2 **Guest VSM** (enabled via vTPM + `Set-VMSecurity -VirtualizationBasedSecurityOptOut $false`) is the primary mechanism for guest VBS/HVCI testing; nested virtualization is reserved only for scenarios that require running Hyper-V inside the guest.
 - **Memory:** `4096 MB` static RAM (`-DynamicMemoryEnabled $false`)
-- **Storage:** `80 GB` max capacity dynamically expanding VHDX (`New-VHD -Dynamic`; allocates on demand — hard minimum initial host space `35 GB`, recommended full-expansion + dump/checkpoint headroom `95 GB`)
+- **Storage:** `80 GB` max capacity dynamically expanding VHDX (`New-VHD -Dynamic`; current file `D:\VMs\CQ0D-Win11-Test\Virtual Hard Disks\CQ0D-Win11-Test.vhdx` is `4,194,304` bytes — unpopulated / OS not installed)
 - **Firmware & Security:** Secure Boot **enabled** (`On`, `MicrosoftWindows`) for initial Windows 11 + HVCI baseline; local key protector configured before enabling vTPM (`Set-VMKeyProtector -NewLocalKeyProtector` + `Enable-VMTPM`); Guest VBS allowed (`Set-VMSecurity -VirtualizationBasedSecurityOptOut $false`). Separate test-signing profile disables guest Secure Boot inside the VM only when testing self-signed `CQ0DCore.sys`.
 - **Guest Verification:** Confirm guest OS runs Windows 11 x64 with KMDF `1.33` in-box and verify guest `TESTSIGNING`, `VirtualizationBasedSecurityStatus == 2`, `SecurityServicesRunning` contains `2`, and `HVCIEnabled == 1`.
 - **Two-Stage Runtime Testing & Checkpoints:**
   - **Stage A (Basic Driver Tests, No Driver Verifier):** Checkpoint `Pre-CQ0DCore-StageA-NoVerifier` -> run T1–T9.
   - **Stage B (Driver Verifier Tests):** Only after Stage A passes cleanly, capture separate checkpoint `Post-StageA-Pre-Verifier`, arm `verifier /standard /driver CQ0DCore.sys`, reboot, re-verify `TESTSIGNING` + `VBS/HVCI`, then run T10 (re-executing T1–T8 under Driver Verifier).
 - **Crash Dumps & Debug:** Kernel Memory Dump (`%SystemRoot%\MEMORY.DMP`) + KDNET over Hyper-V vSwitch.
-- **Provisioning Script:** Prepared at `scripts/Provision-CQ0DTestVM.ps1` (not executed).
+- **Provisioning Script & Observed State:** `scripts/Provision-CQ0DTestVM.ps1` provisioned `CQ0D-Win11-Test` under `D:\VMs\CQ0D-Win11-Test`. Current state is **Off** with Windows 11 guest installation **incomplete** and unresolved lab blockers (`Hyper-V Event 3030` and `VMMS Event 16410` `0x80070015`, see Spec v0.1 §12).
 
 ---
 
-## Phase D — Runtime Smoke Test Matrix (Stage A Baseline -> Stage B Driver Verifier)
+## Phase D — Runtime Smoke Test Matrix (`Planned / Not yet tested`)
 
 ### Stage A — Basic Driver Tests (Without Driver Verifier)
 

@@ -1,15 +1,19 @@
-# CQ-0D Kernel Driver Foundation (Milestone 001)
+# CQ-0D Kernel Driver Foundation (Milestone 001 / Milestone 002 Baseline)
 
-`CQ0DCore` is the initial Windows 11 x64 software-only, non-PnP KMDF control driver for **CQ-0D**. It establishes a restricted, HVCI-compatible communication channel between User Mode and Kernel Mode without implementing monitoring, detection, or enforcement logic.
+`CQ0DCore` is the frozen Milestone 001/002 Windows 11 x64 software-only, non-PnP KMDF control driver for **CQ-0D**. It establishes a restricted, HVCI-aligned communication channel between User Mode and Kernel Mode (`IOCTL_CQ0D_QUERY_STATUS`) without implementing monitoring, callbacks, detection, or enforcement logic.
+
+> **Verification Boundary:** All current guarantees for `CQ0DCore.sys` are **Source-reviewed**, **Build-verified**, and **Static-analysis-verified** only. No driver has been signed, installed, or loaded on the primary host or in any guest VM (**Guest-runtime-verified: None**).
 
 ## Structure
 
 - [`kernel/CQ0DCore/`](kernel/CQ0DCore/) — Non-PnP KMDF control driver (`Driver.c`, `Device.c`, `Queue.c`, `Ioctl.c`, `Driver.h`, `Protocol.h`, `CQ0DCore.vcxproj`)
-- [`tools/CQ0D-SmokeTest/`](tools/CQ0D-SmokeTest/) — User-mode C++ console test utility (`main.cpp`, `CQ0D-SmokeTest.vcxproj`)
+- [`tools/CQ0D-SmokeTest/`](tools/CQ0D-SmokeTest/) — User-mode C++ console test utility (`main.cpp`, `CQ0D-SmokeTest.vcxproj`; supports default status query, `--negative`, and `--stress`)
+- [`scripts/Provision-CQ0DTestVM.ps1`](scripts/Provision-CQ0DTestVM.ps1) — Idempotent Hyper-V Gen 2 VM provisioning script with ownership-verified rollback for `CQ0D-Win11-Test`
 - [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — Driver lifecycle and component architecture
 - [`docs/IOCTL_PROTOCOL.md`](docs/IOCTL_PROTOCOL.md) — `IOCTL_CQ0D_QUERY_STATUS` contract and binary layout
-- [`docs/SECURITY_MODEL.md`](docs/SECURITY_MODEL.md) — ACLs, HVCI/NX compliance, and validation model
-- [`tests/acceptance/CHECKLIST.md`](tests/acceptance/CHECKLIST.md) — Milestone 001 static and future VM acceptance criteria
+- [`docs/SECURITY_MODEL.md`](docs/SECURITY_MODEL.md) — ACLs, HVCI/NX compliance, PE characteristics, and validation model
+- [`tests/acceptance/CHECKLIST.md`](tests/acceptance/CHECKLIST.md) — Acceptance criteria categorized by verification state (`Source-reviewed` through `Planned / Not yet tested`)
+- [`tests/acceptance/RUNTIME_VALIDATION_PLAN.md`](tests/acceptance/RUNTIME_VALIDATION_PLAN.md) — Milestone 002 isolated VM signing, HVCI, and runtime validation plan
 
 ## Build Prerequisites
 

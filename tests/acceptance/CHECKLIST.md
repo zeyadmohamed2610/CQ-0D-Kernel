@@ -1,33 +1,43 @@
-# Milestone 001 — Acceptance Verification Checklist
+# CQ-0D Control Driver — Acceptance Verification Checklist (Milestone 001 / 002 Baseline)
 
-## Environment & Build Verification
+Verification items are grouped strictly by evidence type so build/static checks are never conflated with unexecuted guest runtime verification.
 
-| # | Criterion | Status | Notes |
+## 1. Source-reviewed
+
+| # | Criterion | Status | Evidence / Notes |
 |---|---|---|---|
-| 1 | `CQ0DCore` MSBuild (`Debug\|x64`) | Passed (`ExitCode: 0`) | `0` warnings, `0` errors -> `kernel\CQ0DCore\build\x64\Debug\CQ0DCore.sys` (`14336` bytes), `ApiValidator`: `Driver is 'Universal'` |
-| 2 | `CQ0DCore` MSBuild (`Release\|x64`) | Passed (`ExitCode: 0`) | `0` warnings, `0` errors -> `kernel\CQ0DCore\build\x64\Release\CQ0DCore.sys` (`11264` bytes), `ApiValidator`: `Driver is 'Universal'`, `dumpbin` verified `FxDriverEntry`, `0x1000` section alignment, `NX` + `CFG` + `Dynamic base`, zero `W+X` sections |
-| 3 | Direct WDK 26100 `/analyze` (PREfast) check | Passed (`ExitCode: 0`) | `cl.exe` (`19.44.35226`) `/kernel /W4 /WX /guard:cf /sdl /Qspectre /analyze` on `Driver.c`, `Device.c`, `Queue.c`, `Ioctl.c`: `0` errors, `0` warnings |
-| 4 | `CQ0D-SmokeTest` builds (`Debug\|x64` & `Release\|x64`) | Passed (MSBuild) | Built via VS 2022 Build Tools (`v143`) + Windows SDK `10.0.26100.0` (`0` warnings, `0` errors) |
-| 5 | IOCTL structures have consistent, documented layouts | Verified | `Protocol.h` (`C_ASSERT`/`static_assert` == 32 bytes) & `IOCTL_PROTOCOL.md` |
-| 6 | Device ACLs restrict access to LocalSystem & Administrators | Verified (Static) | `WdfControlDeviceInitAllocate(Driver, &SDDL_DEVOBJ_SYS_ALL_ADM_ALL)` + `FILE_DEVICE_SECURE_OPEN` |
-| 7 | Invalid IOCTL requests are rejected | Verified (Static) | Non-`METHOD_BUFFERED`, unknown IOCTLs, non-zero input, `< 32` or `> 4096` output rejected |
-| 8 | Driver initialization and cleanup paths reviewed | Verified (Static) | `WdfDeviceInitFree` pre-create, `WdfObjectDelete` post-create, `CQ0DEvtDeviceContextCleanup` (non-paged, `<= DISPATCH_LEVEL`), `CQ0DEvtDriverUnload` |
-| 9 | No undocumented API or forbidden kernel technique used | Verified (Static) | Documented WDM/KMDF APIs only; verified Universal DDIs via `ApiValidator.exe` |
-| 10 | HVCI compatibility reviewed | Verified (Static) | `POOL_NX_OPTIN=1`, `ExInitializeDriverRuntime(DrvRtPoolNxOptIn)`, `/INTEGRITYCHECK`, `/NXCOMPAT`, no W+X allocations |
-| 11 | All build claims backed by actual build output | Verified | Exact MSBuild and direct WDK toolchain outputs recorded in final report |
+| 1 | IOCTL structures have consistent, documented layouts | Verified | `kernel/CQ0DCore/Protocol.h` (`C_ASSERT`/`static_assert` == 32 bytes) & `docs/IOCTL_PROTOCOL.md` |
+| 2 | Device ACLs restrict access to `LocalSystem` & `Administrators` | Verified | `WdfControlDeviceInitAllocate(Driver, &SDDL_DEVOBJ_SYS_ALL_ADM_ALL)` + `FILE_DEVICE_SECURE_OPEN` in `Device.c` |
+| 3 | Invalid IOCTL requests are rejected in source logic | Verified | Non-`METHOD_BUFFERED`, unknown IOCTLs, non-zero input (`!= 0`), and `< 32` or `> 4096` output lengths rejected in `Queue.c` / `Ioctl.c` |
+| 4 | Driver initialization and cleanup paths handle rollback safely | Verified | `WdfDeviceInitFree` pre-create, `WdfObjectDelete` post-create, `CQ0DEvtDeviceContextCleanup` (non-paged, `<= DISPATCH_LEVEL`), `CQ0DEvtDriverUnload` |
+| 5 | No undocumented API or forbidden kernel technique present | Verified | Documented WDM/KMDF APIs only; no SSDT/IDT/GDT hooks, DKOM, `METHOD_NEITHER`, or dynamic W+X allocations |
+| 6 | `/INTEGRITYCHECK` (`0x0080`) intentionally deferred for M001/M002 | Verified | `CQ0DCore.vcxproj` does **not** set `/INTEGRITYCHECK`; required before future registration of `PsSetCreateProcessNotifyRoutineEx` or `ObRegisterCallbacks` |
 
-## Code Analysis & WDK 26100 Notes (SDV Deprecation)
+## 2. Build-verified
 
-- **Static Driver Verifier (SDV) is NOT available in WDK 26100:** `Windows Kits\10\build\10.0.26100.0\WindowsDriver.Sdv.targets` explicitly warns that SDV is no longer included in the WDK and is incompatible with VS 2022 and later. Do **not** run or claim SDV verification on WDK 26100.
-- **Supported WDK 26100 Static Analysis Alternatives:**
-  1. **CodeQL (with Windows Driver CodeQL queries / SARIF):** Supported for WDK 26100 and HLK Driver Verification Log (`dvl.exe` in `Windows Kits\10\Tools\dvl\dvl.exe` consumes SARIF). Requires installing `codeql` CLI + `microsoft/windows-drivers` CodeQL packs (`codeql` is not currently installed on `PATH`).
-  2. **MSVC / PREfast Driver Code Analysis (`/analyze`):** Uses WDK rulesets installed under `Windows Kits\10\CodeAnalysis\` (`DriverMinimumRules.ruleset`, `DriverRecommendedRules.ruleset`, `DriverMustFixRules.ruleset`).
-  3. **ApiValidator (`ApiValidator.exe`):** Verifies Universal Windows Driver DDI compliance against `UniversalDDIs.xml`.
+| # | Criterion | Status | Evidence / Notes |
+|---|---|---|---|
+| 1 | `CQ0DCore` MSBuild (`Debug\|x64`) | Passed (`ExitCode: 0`) | `0` warnings, `0` errors -> `kernel\CQ0DCore\build\x64\Debug\CQ0DCore.sys` (`14336` bytes) |
+| 2 | `CQ0DCore` MSBuild (`Release\|x64`) | Passed (`ExitCode: 0`) | `0` warnings, `0` errors -> `kernel\CQ0DCore\build\x64\Release\CQ0DCore.sys` (`11264` bytes) |
+| 3 | `CQ0D-SmokeTest` MSBuild (`Debug\|x64` & `Release\|x64`) | Passed (`ExitCode: 0`) | Built via VS 2022 Build Tools (`v143`) + Windows SDK `10.0.26100.0` (`/W4 /WX /sdl /guard:cf`, `0` warnings, `0` errors) |
 
-## Future Runtime Acceptance (Post-MSBuild & Isolated Test VM Only)
+## 3. Static-analysis-verified
 
-Do **not** execute on the development host without an authorized test-signing / isolated VM workflow:
-1. Verify `CQ0DCore.sys` passes Driver Verifier (Pool Tracking, Force IRQL Checking, I/O Verification) in an isolated test VM with HVCI enabled.
-2. Run `CQ0D-SmokeTest.exe` as an unprivileged user -> confirm `ERROR_ACCESS_DENIED` (exit code `3`).
-3. Run `CQ0D-SmokeTest.exe` as an elevated Administrator -> confirm `IOCTL_CQ0D_QUERY_STATUS` returns `StructSize = 32`, `ProtocolVersion = 1.0`, `DriverVersion = 0.1.0`, `InitStatus = READY (0x00000001)`, `SupportedFeatures = 0x0000000000000001`.
-4. Stop and unload `CQ0DCore` -> run `CQ0D-SmokeTest.exe` -> confirm `ERROR_FILE_NOT_FOUND` (exit code `2`) and zero leaked device/symbolic link objects.
+| # | Criterion | Status | Evidence / Notes |
+|---|---|---|---|
+| 1 | PE header & HVCI section alignment inspection (`dumpbin /headers`) | Passed | Verified on both `Debug\|x64` and `Release\|x64` `CQ0DCore.sys`: `1000` (`0x1000`) section alignment, `4160` (`0x4160`) DLL characteristics (`High Entropy Virtual Addresses`, `Dynamic base`, `NX compatible`, `Control Flow Guard`), zero W+X sections. `IMAGE_DLLCHARACTERISTICS_FORCE_INTEGRITY` (`0x0080`) is **absent** (consistent with `<Link>` config lacking `/INTEGRITYCHECK`). |
+| 2 | Universal Windows Driver DDI validation (`ApiValidator.exe`) | Passed | Both `Debug\|x64` and `Release\|x64` `CQ0DCore.sys` verified `Driver is 'Universal'` |
+| 3 | Direct WDK `10.0.26100.0` `/analyze` (PREfast) check | Passed (`ExitCode: 0`) | `cl.exe` (`19.44.35226`) `/kernel /W4 /WX /guard:cf /sdl /Qspectre /analyze` on `Driver.c`, `Device.c`, `Queue.c`, `Ioctl.c`: `0` errors, `0` warnings |
+| 4 | Static Driver Verifier (SDV) status on WDK 26100 | Not Applicable (Removed in WDK 26100) | `Windows Kits\10\build\10.0.26100.0\WindowsDriver.Sdv.targets` removes SDV; `/analyze`, `ApiValidator.exe`, and CodeQL (`dvl.exe` SARIF) replace it |
+
+## 4. Guest-runtime-verified
+
+- **None executed yet.** `CQ0DCore.sys` has not been signed, installed, or loaded on any host or guest VM.
+
+## 5. Planned / Not yet tested
+
+Do **not** run kernel driver load tests on the primary development host; execute only inside the isolated Hyper-V test VM once guest Windows 11 installation and test-signing preparation succeed:
+1. CodeQL Windows Driver SARIF analysis + HLK Driver Verification Log (`dvl.exe`) — `codeql` CLI not installed yet.
+2. **T1–T8 (Stage A Basic Driver Tests):** Load `CQ0DCore.sys`, verify `\Device\CQ0DCore` + ACL (`ERROR_ACCESS_DENIED` / exit `3` unprivileged, `IOCTL_CQ0D_QUERY_STATUS` 32-byte response privileged), `--negative` & `--stress` (`1,000` cycles), and clean unload (`ERROR_FILE_NOT_FOUND` / exit `2`).
+3. **T9 (HVCI Compatibility Runtime Gate):** Execute T1–T8 while confirming `VirtualizationBasedSecurityStatus == 2`, `SecurityServicesRunning` contains `2`, and `HVCIEnabled == 1`.
+4. **T10 (Stage B Driver Verifier Validation):** Enable `verifier /standard /driver CQ0DCore.sys`, reboot VM, re-verify HVCI, and re-run T1–T8 with zero bugchecks (`0xC4`) or leaked objects/pool allocations.

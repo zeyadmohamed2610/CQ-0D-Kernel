@@ -1,10 +1,10 @@
-# CQ-0D Architecture — Milestone 001 (Kernel Driver Foundation)
+# CQ-0D Architecture — Milestone 001 / Milestone 002 Baseline (Kernel Driver Foundation)
 
 ## Overview
 
-`CQ0DCore` is the foundational Windows 11 x64 kernel-mode component of CQ-0D. In Milestone 001, it is intentionally scoped as a minimal, software-only, non-PnP Kernel-Mode Driver Framework (KMDF) control driver that establishes a hardened User-Mode to Kernel-Mode communication boundary.
+`CQ0DCore` is the foundational Windows 11 x64 kernel-mode component of CQ-0D. In the frozen Milestone 001 / Milestone 002 baseline (`DriverVersion 0.1.0`, `ProtocolVersion 1.0`), it is intentionally scoped as a minimal, software-only, non-PnP Kernel-Mode Driver Framework (KMDF `1.33`) control driver that establishes a hardened User-Mode to Kernel-Mode communication boundary.
 
-Telemetry collection, threat detection, and enforcement (Process, Thread, Image, Registry, File System, Network, and Causal Intelligence integration in Rust) are explicitly out of scope for Milestone 001.
+Telemetry collection, kernel callbacks, decision engine logic, and enforcement are out of scope for the frozen `CQ0DCore` control-driver baseline.
 
 ## Component Layout
 
@@ -19,14 +19,17 @@ CQ-0D-Kernel/
 │   ├── Protocol.h          Shared KM/UM IOCTL codes and fixed-size structs
 │   └── CQ0DCore.vcxproj    x64 KMDF 1.33 driver project (Debug/Release)
 ├── tools/CQ0D-SmokeTest/
-│   ├── main.cpp            User-mode console utility for IOCTL verification
+│   ├── main.cpp            User-mode console utility (--negative, --stress)
 │   └── CQ0D-SmokeTest.vcxproj
+├── scripts/
+│   └── Provision-CQ0DTestVM.ps1  Idempotent Hyper-V Gen 2 test VM provisioner
 ├── docs/
 │   ├── ARCHITECTURE.md
 │   ├── IOCTL_PROTOCOL.md
 │   └── SECURITY_MODEL.md
 ├── tests/acceptance/
-│   └── CHECKLIST.md
+│   ├── CHECKLIST.md
+│   └── RUNTIME_VALIDATION_PLAN.md
 └── README.md
 ```
 
