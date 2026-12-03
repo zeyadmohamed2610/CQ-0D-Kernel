@@ -121,10 +121,20 @@ bool cq0d_context_store_is_valid(const cq0d_context_store_t *store)
         !cq0d_ctx_bool_valid(&store->tombstone_history_truncated) ||
         !cq0d_ctx_bool_valid(&store->capacity_degraded) ||
         !cq0d_ctx_bool_valid(&store->overflow_history_truncated) ||
+        !cq0d_ctx_bool_valid(&store->verifier_registered) ||
         (store->padding[0] != 0U) ||
-        (store->padding[1] != 0U) ||
-        (store->padding[2] != 0U)) {
+        (store->padding[1] != 0U)) {
         return false;
+    }
+
+    if (store->verifier_registered) {
+        if ((store->overflow_verifier == NULL) || (store->overflow_verifier_ctx == NULL)) {
+            return false;
+        }
+    } else {
+        if ((store->overflow_verifier != NULL) || (store->overflow_verifier_ctx != NULL)) {
+            return false;
+        }
     }
 
     if ((store->tombstone_history_truncated != (store->tombstone_evictions > 0ULL)) ||
@@ -547,6 +557,34 @@ static bool cq0d_event_has_telemetry_loss_flags(const cq0d_event_t *event)
            (event->context_presence != CQ0D_PRESENCE_PRESENT);
 }
 
+static bool cq0d_store_has_telemetry_activated(const cq0d_context_store_t *store)
+{
+    return (store->active_session_id != 0ULL) ||
+           (store->stream_received_events > 0ULL) ||
+           (store->active_count > 0ULL) ||
+           (store->overflow_rejections > 0ULL) ||
+           (store->session_restart_count > 0ULL);
+}
+
+static bool cq0d_store_has_unresolved_overflow(const cq0d_context_store_t *store)
+{
+    uint32_t i;
+
+    if (store->capacity_degraded ||
+        store->overflow_history_truncated ||
+        (store->overflow_evicted_active_count > 0U)) {
+        return true;
+    }
+
+    for (i = 0U; i < store->overflow_count; ++i) {
+        if (store->overflow_records[i].active) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
 cq0d_context_status_t cq0d_context_store_init(
     cq0d_context_store_t *store,
     uint64_t policy_generation,
@@ -585,6 +623,37 @@ cq0d_context_status_t cq0d_context_store_init_with_profile(
     store->active_policy_generation = policy_generation;
     store->collector_stale_threshold_ns = collector_stale_threshold_ns;
     store->max_event_delay_ns = max_event_delay_ns;
+    return CQ0D_CTX_OK;
+}
+
+cq0d_context_status_t cq0d_context_store_init_with_verifier(
+    cq0d_context_store_t *store,
+    cq0d_ingest_profile_t profile,
+    uint64_t policy_generation,
+    uint64_t collector_stale_threshold_ns,
+    uint64_t max_event_delay_ns,
+    cq0d_overflow_verifier_fn verifier_fn,
+    void *verifier_ctx)
+{
+    cq0d_context_status_t status;
+
+    if ((verifier_fn == NULL) || (verifier_ctx == NULL)) {
+        return CQ0D_CTX_ERR_INVALID_ARG;
+    }
+
+    status = cq0d_context_store_init_with_profile(
+        store,
+        profile,
+        policy_generation,
+        collector_stale_threshold_ns,
+        max_event_delay_ns);
+    if (status != CQ0D_CTX_OK) {
+        return status;
+    }
+
+    store->overflow_verifier = verifier_fn;
+    store->overflow_verifier_ctx = verifier_ctx;
+    store->verifier_registered = true;
     return CQ0D_CTX_OK;
 }
 
@@ -641,12 +710,39 @@ cq0d_context_status_t cq0d_context_register_overflow_verifier(
         return CQ0D_CTX_ERR_CORRUPT_STORE;
     }
 
-    if ((verifier_fn == NULL) && (verifier_ctx != NULL)) {
+    if ((verifier_fn == NULL) || (verifier_ctx == NULL)) {
         return CQ0D_CTX_ERR_INVALID_ARG;
+    }
+
+    /*
+     * Registration must occur pre-activation on an unregistered store; runtime
+     * replacement or post-activation registration is rejected. Note: the C core
+     * cannot defend against arbitrary in-process memory corruption.
+     */
+    if (store->verifier_registered || cq0d_store_has_telemetry_activated(store)) {
+        return CQ0D_CTX_ERR_VERIFIER_LOCKED;
     }
 
     store->overflow_verifier = verifier_fn;
     store->overflow_verifier_ctx = verifier_ctx;
+    store->verifier_registered = true;
+    return CQ0D_CTX_OK;
+}
+
+cq0d_context_status_t cq0d_context_unregister_overflow_verifier(
+    cq0d_context_store_t *store)
+{
+    if (!cq0d_context_store_is_valid(store)) {
+        return CQ0D_CTX_ERR_CORRUPT_STORE;
+    }
+
+    if (!store->verifier_registered || cq0d_store_has_unresolved_overflow(store)) {
+        return CQ0D_CTX_ERR_RECOVERY_PRECONDITION;
+    }
+
+    store->overflow_verifier = NULL;
+    store->overflow_verifier_ctx = NULL;
+    store->verifier_registered = false;
     return CQ0D_CTX_OK;
 }
 
@@ -814,21 +910,27 @@ cq0d_context_status_t cq0d_context_reconcile_overflow_epoch(
     cq0d_context_store_t *store,
     const cq0d_overflow_reconciliation_evidence_t *evidence)
 {
+    uint32_t i;
+    cq0d_overflow_verified_claims_t verified_claims;
+
     if (!cq0d_context_store_is_valid(store)) {
         return CQ0D_CTX_ERR_CORRUPT_STORE;
     }
 
     if ((evidence == NULL) ||
         (evidence->struct_size != (uint32_t)sizeof(*evidence)) ||
+        (evidence->attestation_payload_len > CQ0D_MAX_ATTESTATION_PAYLOAD_BYTES) ||
         !cq0d_ctx_bool_valid(&evidence->inventory_complete) ||
         !cq0d_ctx_bool_valid(&evidence->untracked_lifetimes_terminated) ||
-        !cq0d_ctx_bool_valid(&evidence->cryptographic_attestation_verified) ||
         (evidence->padding[0] != 0U) ||
-        (evidence->padding[1] != 0U) ||
-        (evidence->padding[2] != 0U) ||
-        (evidence->padding[3] != 0U) ||
-        (evidence->padding[4] != 0U)) {
+        (evidence->padding[1] != 0U)) {
         return CQ0D_CTX_ERR_INVALID_ARG;
+    }
+
+    for (i = evidence->attestation_payload_len; i < CQ0D_MAX_ATTESTATION_PAYLOAD_BYTES; ++i) {
+        if (evidence->attestation_payload[i] != 0U) {
+            return CQ0D_CTX_ERR_INVALID_ARG;
+        }
     }
 
     if ((store->active_session_id == 0ULL) ||
@@ -839,12 +941,21 @@ cq0d_context_status_t cq0d_context_reconcile_overflow_epoch(
         return CQ0D_CTX_ERR_SESSION_REGRESSION;
     }
 
-    if (store->overflow_verifier == NULL) {
+    if (!store->verifier_registered ||
+        (store->overflow_verifier == NULL) ||
+        (store->overflow_verifier_ctx == NULL)) {
         return CQ0D_CTX_ERR_VERIFIER_UNAVAILABLE;
     }
 
-    if ((evidence->verifier_kind != CQ0D_VERIFIER_SIGNED_CONTROL_PLANE) ||
-        !evidence->cryptographic_attestation_verified) {
+    if (evidence->verifier_kind == CQ0D_VERIFIER_MOCK_TEST) {
+        if (store->profile != CQ0D_PROFILE_SYNTHETIC_TEST) {
+            return CQ0D_CTX_ERR_VERIFIER_REJECTED;
+        }
+    } else if (evidence->verifier_kind != CQ0D_VERIFIER_SIGNED_CONTROL_PLANE) {
+        return CQ0D_CTX_ERR_VERIFIER_REJECTED;
+    }
+
+    if (evidence->attestation_payload_len == 0U) {
         return CQ0D_CTX_ERR_VERIFIER_REJECTED;
     }
 
@@ -862,7 +973,32 @@ cq0d_context_status_t cq0d_context_reconcile_overflow_epoch(
         return CQ0D_CTX_ERR_RECOVERY_PRECONDITION;
     }
 
-    if (!store->overflow_verifier(evidence, store->overflow_verifier_ctx)) {
+    memset(&verified_claims, 0, sizeof(verified_claims));
+    verified_claims.struct_size = (uint32_t)sizeof(verified_claims);
+    if (!store->overflow_verifier(evidence, store->overflow_verifier_ctx, &verified_claims)) {
+        return CQ0D_CTX_ERR_VERIFIER_REJECTED;
+    }
+
+    if ((verified_claims.struct_size != (uint32_t)sizeof(verified_claims)) ||
+        (verified_claims.reserved != 0U) ||
+        !cq0d_ctx_bool_valid(&verified_claims.authenticated_inventory_complete) ||
+        !cq0d_ctx_bool_valid(&verified_claims.authenticated_untracked_lifetimes_terminated) ||
+        !cq0d_ctx_bool_valid(&verified_claims.cryptographic_signature_authenticated) ||
+        (verified_claims.padding[0] != 0U) ||
+        (verified_claims.padding[1] != 0U) ||
+        (verified_claims.padding[2] != 0U) ||
+        (verified_claims.padding[3] != 0U) ||
+        (verified_claims.padding[4] != 0U) ||
+        !verified_claims.cryptographic_signature_authenticated ||
+        !verified_claims.authenticated_inventory_complete ||
+        !verified_claims.authenticated_untracked_lifetimes_terminated ||
+        (verified_claims.authenticated_session_id != store->active_session_id) ||
+        (verified_claims.authenticated_prev_overflow_epoch != store->overflow_epoch) ||
+        (verified_claims.authenticated_new_overflow_epoch != evidence->new_overflow_epoch) ||
+        (verified_claims.authenticated_verification_generation != evidence->verification_generation) ||
+        (verified_claims.authenticated_snapshot_timestamp_ns != evidence->snapshot_timestamp_ns) ||
+        (verified_claims.authenticated_active_slots != store->active_count) ||
+        (verified_claims.authenticated_overflow_rejections != store->overflow_rejections)) {
         return CQ0D_CTX_ERR_VERIFIER_REJECTED;
     }
 

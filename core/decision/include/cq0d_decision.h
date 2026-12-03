@@ -118,6 +118,9 @@ typedef struct cq0d_hard_policy {
     bool abstain_on_replay_truncation;
     /* Must NOT be bypassed by abstain_on_incomplete_telemetry; default false. */
     bool allow_unresolved_lineage_override;
+    /* Must NOT be bypassed by abstain_on_incomplete_telemetry; default false. */
+    bool allow_capacity_degradation_override;
+    uint8_t padding[7];
 } cq0d_hard_policy_t;
 
 typedef struct cq0d_floor_eval {
@@ -177,9 +180,10 @@ typedef struct cq0d_decision_result {
     bool capacity_degraded;
     bool lineage_is_resolved;
     bool lineage_override_applied;
-    bool confidence_is_calibrated; /* Always false in Stage B1.1.2.1 */
+    bool confidence_is_calibrated; /* Always false in Stage B1.1.2.2 */
     bool is_synthetic_evaluation;
-    uint8_t reserved[6];
+    bool capacity_degradation_override_applied;
+    uint8_t reserved[5];
 } cq0d_decision_result_t;
 
 cq0d_floor_eval_t cq0d_eval_hard_policy_floor(

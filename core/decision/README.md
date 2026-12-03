@@ -1,23 +1,20 @@
-# CQ-0D Portable Deterministic Decision Core (Stage B1.1.2.1)
+# CQ-0D Portable Deterministic Decision Core (Stage B1.1.2.2)
 
 Pure portable C17 implementation (`CQ0DDecisionCore`) with zero WDK, KMDF, FltMgr, WFP, DeepCausality, Python, ML, or dynamic-memory dependencies.
 
 ## Hardened Trust Boundaries & Lineage Contracts
 
-### 1. Bounded Overflow Truncation & External-Verifier Reconciliation
+### 1. Bounded Overflow Truncation & External-Verifier Attestation Contract
 - `CAPACITY_EXHAUSTED` tracks up to `16` rejected lifetimes in `overflow_records[]`, preferring reuse of retired (`active == false`) entries before touching active records.
 - If more than `16` concurrent active lifetimes are rejected, `overflow_history_truncated = true` and `overflow_evicted_active_count` increments.
 - `cq0d_context_recover_capacity` refuses ordinary capacity recovery while `overflow_history_truncated` or `overflow_evicted_active_count > 0` remains unresolved (`CQ0D_CTX_ERR_RECOVERY_PRECONDITION`).
-- The C core does not ship cryptographic verification; resolving truncated overflow populations requires registering a trusted external verifier (`cq0d_context_register_overflow_verifier`, `CQ0D_VERIFIER_SIGNED_CONTROL_PLANE`) and supplying complete, verified `cq0d_overflow_reconciliation_evidence_t` bound to `active_session_id`, prior `overflow_epoch`, monotonic `verification_generation`, snapshot timestamp, exact active/rejected counts, and terminated untracked lifetimes. Unverified stores return `CQ0D_CTX_ERR_VERIFIER_UNAVAILABLE` and remain safely degraded (`capacity_degraded = true`).
+- **No cryptographic verification in C core:** The portable C17 core performs **zero** cryptographic verification itself and does not treat caller-supplied booleans as proof. `cq0d_overflow_reconciliation_evidence_t` carries a bounded opaque `attestation_payload[256]` (`cq0d_context_store_init_with_verifier` / pre-activation `cq0d_context_register_overflow_verifier`). The external verifier callback receives `(evidence, verifier_ctx, &out_verified_claims)`, independently verifies signatures/trust roots against `verifier_ctx`, and outputs `cq0d_overflow_verified_claims_t`, which `cq0d_context_reconcile_overflow_epoch` binds to `active_session_id`, `overflow_epoch`, `verification_generation`, `active_count`, `overflow_rejections`, and termination state. Without a real external verifier, the store remains fail-closed (`CQ0D_CTX_ERR_VERIFIER_UNAVAILABLE`, `capacity_degraded = true`).
+- **Verifier lifecycle & trust assumptions:** `CQ0D_VERIFIER_MOCK_TEST` is rejected in `CQ0D_PROFILE_PRODUCTION`. Runtime verifier replacement or late post-activation registration is rejected (`CQ0D_CTX_ERR_VERIFIER_LOCKED`), unregistration is forbidden while unresolved overflow exists (`CQ0D_CTX_ERR_RECOVERY_PRECONDITION`), and inconsistent `(verifier_registered, overflow_verifier, overflow_verifier_ctx)` combinations are rejected. The C core cannot defend its own RAM against arbitrary in-process memory corruption; protection of `verifier_ctx` and control-plane keys relies on host process/kernel isolation (external production verifier integration remains pending).
 
-### 2. Epistemic Parent Lineage & Non-Bypassable Policy (`cq0d_lineage_status_t`)
-- `CQ0D_LINEAGE_ROOT_PROCESS`: `parent_presence == CQ0D_PRESENCE_MISSING` (resolved).
-- `CQ0D_LINEAGE_PARENT_LINKED`: `parent_presence == CQ0D_PRESENCE_PRESENT` and parent lifetime resolved in active table (resolved).
-- `CQ0D_LINEAGE_PARENT_EXITED`: supplied parent identity found in `exited_tombstones[]` (`telemetry_incomplete = true`, `CQ0D_INCOMPLETE_PARENT_LINEAGE`).
-- `CQ0D_LINEAGE_PARENT_OVERFLOW_LOST`: supplied parent identity lost in overflow tracking (`CQ0D_INCOMPLETE_PARENT_LINEAGE | CQ0D_INCOMPLETE_CAPACITY_OVERFLOW`).
-- `CQ0D_LINEAGE_PARENT_CONTEXT_UNAVAILABLE`: supplied parent identity is absent from active contexts, bounded tombstones (`32` entries; `tombstone_history_truncated` / `tombstone_evictions`), and overflow records — without claiming the parent never existed (`CQ0D_INCOMPLETE_PARENT_LINEAGE`).
-- `CQ0D_LINEAGE_PARENT_UNKNOWN_OR_UNSUPPORTED`: non-missing, non-present `parent_presence` (`CQ0D_INCOMPLETE_PARENT_LINEAGE`).
-- Unresolved lineage always fails safe to `CQ0D_REASON_ABSTAIN_INCOMPLETE_LINEAGE`, cannot be bypassed by setting `abstain_on_incomplete_telemetry = false`, and only permits override when explicit `allow_unresolved_lineage_override = true` is configured (auditable via `lineage_is_resolved` and `lineage_override_applied` in `cq0d_decision_result_t`).
+### 2. Epistemic Parent Lineage & Non-Bypassable Safety Overrides
+- `CQ0D_LINEAGE_ROOT_PROCESS` and `CQ0D_LINEAGE_PARENT_LINKED` represent resolved lineage (`lineage_is_resolved = true`).
+- `CQ0D_LINEAGE_PARENT_EXITED`, `CQ0D_LINEAGE_PARENT_OVERFLOW_LOST`, `CQ0D_LINEAGE_PARENT_CONTEXT_UNAVAILABLE` (`tombstone_history_truncated` / `tombstone_evictions`), and `CQ0D_LINEAGE_PARENT_UNKNOWN_OR_UNSUPPORTED` preserve parent identity as evidence without fabricating ancestry.
+- **Non-bypassable fail-safe gates:** Setting `abstain_on_incomplete_telemetry = false` alone **cannot** bypass unresolved lineage or unresolved capacity degradation (`CQ0D_REASON_ABSTAIN_CAPACITY_OVERFLOW`). Overrides are decoupled and explicit (`allow_unresolved_lineage_override` -> `lineage_override_applied`, `allow_capacity_degradation_override` -> `capacity_degradation_override_applied`, both default `false`). Previously contaminated contexts keep `telemetry_incomplete = true`.
 
 ### 3. Strict Recovery & Agent Session Binding
 - `cq0d_context_begin_source_recovery`, `cq0d_context_recover_capacity`, and `cq0d_context_reconcile_overflow_epoch` require exact equality with `store->active_session_id` (`CQ0D_CTX_ERR_SESSION_MISMATCH` on `0` or future session, `CQ0D_CTX_ERR_SESSION_REGRESSION` on older session).

@@ -124,25 +124,43 @@ static int prime_prod_sensors(cq0d_context_store_t *store, uint64_t session_id, 
     return 0;
 }
 
-typedef struct test_verifier_state {
+typedef struct test_mock_verifier_state {
     uint32_t calls;
     bool allow;
+    bool forge_bad_claims_session;
+    bool forge_bad_claims_prev_epoch;
+    bool forge_bad_claims_active_slots;
+    bool forge_bad_claims_rejections;
+    bool forge_bad_claims_unauthenticated;
+    bool forge_bad_claims_incomplete;
     uint64_t required_session_id;
     uint64_t required_epoch;
-} test_verifier_state_t;
+} test_mock_verifier_state_t;
 
-static bool test_overflow_verifier_cb(
+/*
+ * [MOCK-ONLY NON-CRYPTOGRAPHIC TEST VERIFIER]
+ * Simulates an external control-plane attestation verifier for deterministic unit tests.
+ * Never performs real cryptographic signature verification.
+ */
+static bool test_mock_overflow_verifier_cb(
     const cq0d_overflow_reconciliation_evidence_t *evidence,
-    void *verifier_ctx)
+    void *verifier_ctx,
+    cq0d_overflow_verified_claims_t *out_verified_claims)
 {
-    const test_verifier_state_t *state = (const test_verifier_state_t *)verifier_ctx;
-    test_verifier_state_t *mutable_state = (test_verifier_state_t *)verifier_ctx;
-    if ((evidence == NULL) || (state == NULL)) {
+    static const char mock_tag[] = "MOCK-CTRL-PROOF-V1";
+    const size_t mock_tag_len = sizeof(mock_tag) - 1U;
+    test_mock_verifier_state_t *state = (test_mock_verifier_state_t *)verifier_ctx;
+
+    if ((evidence == NULL) || (state == NULL) || (out_verified_claims == NULL)) {
         return false;
     }
 
-    mutable_state->calls += 1U;
+    state->calls += 1U;
     if (!state->allow) {
+        return false;
+    }
+    if ((evidence->attestation_payload_len < mock_tag_len) ||
+        (memcmp(evidence->attestation_payload, mock_tag, mock_tag_len) != 0)) {
         return false;
     }
     if ((state->required_session_id != 0ULL) &&
@@ -154,9 +172,29 @@ static bool test_overflow_verifier_cb(
         return false;
     }
 
-    return evidence->inventory_complete &&
-           evidence->untracked_lifetimes_terminated &&
-           evidence->cryptographic_attestation_verified;
+    memset(out_verified_claims, 0, sizeof(*out_verified_claims));
+    out_verified_claims->struct_size = (uint32_t)sizeof(*out_verified_claims);
+    out_verified_claims->authenticated_session_id =
+        state->forge_bad_claims_session ? (evidence->session_id + 1ULL) : evidence->session_id;
+    out_verified_claims->authenticated_prev_overflow_epoch =
+        state->forge_bad_claims_prev_epoch ? (evidence->expected_prev_overflow_epoch + 99ULL)
+                                           : evidence->expected_prev_overflow_epoch;
+    out_verified_claims->authenticated_new_overflow_epoch = evidence->new_overflow_epoch;
+    out_verified_claims->authenticated_verification_generation = evidence->verification_generation;
+    out_verified_claims->authenticated_snapshot_timestamp_ns = evidence->snapshot_timestamp_ns;
+    out_verified_claims->authenticated_active_slots =
+        state->forge_bad_claims_active_slots ? (evidence->expected_active_slots + 1U)
+                                             : evidence->expected_active_slots;
+    out_verified_claims->authenticated_overflow_rejections =
+        state->forge_bad_claims_rejections ? (evidence->observed_overflow_rejections + 1U)
+                                           : evidence->observed_overflow_rejections;
+    out_verified_claims->authenticated_inventory_complete =
+        state->forge_bad_claims_incomplete ? false : evidence->inventory_complete;
+    out_verified_claims->authenticated_untracked_lifetimes_terminated =
+        evidence->untracked_lifetimes_terminated;
+    out_verified_claims->cryptographic_signature_authenticated =
+        !state->forge_bad_claims_unauthenticated;
+    return true;
 }
 
 static cq0d_overflow_reconciliation_evidence_t make_valid_reconcile_evidence(
@@ -165,7 +203,10 @@ static cq0d_overflow_reconciliation_evidence_t make_valid_reconcile_evidence(
     uint64_t verification_generation,
     uint64_t snapshot_timestamp_ns)
 {
+    static const char mock_tag[] = "MOCK-CTRL-PROOF-V1";
+    const size_t mock_tag_len = sizeof(mock_tag) - 1U;
     cq0d_overflow_reconciliation_evidence_t ev;
+
     memset(&ev, 0, sizeof(ev));
     ev.struct_size = (uint32_t)sizeof(ev);
     ev.verifier_kind = CQ0D_VERIFIER_SIGNED_CONTROL_PLANE;
@@ -176,9 +217,10 @@ static cq0d_overflow_reconciliation_evidence_t make_valid_reconcile_evidence(
     ev.snapshot_timestamp_ns = snapshot_timestamp_ns;
     ev.expected_active_slots = store->active_count;
     ev.observed_overflow_rejections = store->overflow_rejections;
+    ev.attestation_payload_len = (uint32_t)mock_tag_len;
+    memcpy(ev.attestation_payload, mock_tag, mock_tag_len);
     ev.inventory_complete = true;
     ev.untracked_lifetimes_terminated = true;
-    ev.cryptographic_attestation_verified = true;
     return ev;
 }
 
@@ -1589,10 +1631,13 @@ static int test_capacity_exhaustion_degradation_and_recovery(void)
     cq0d_decision_result_t res;
     const cq0d_process_context_t *ctx_second;
     const cq0d_process_context_t *ctx_post;
+    test_mock_verifier_state_t verifier_state;
     uint32_t i;
 
     seq_tracker_init(&seq);
-    ASSERT_EQ_U64(cq0d_context_store_init(&store, 1ULL, 1000000ULL), CQ0D_CTX_OK);
+    memset(&verifier_state, 0, sizeof(verifier_state));
+    verifier_state.allow = true;
+    ASSERT_EQ_U64(cq0d_context_store_init_with_verifier(&store, CQ0D_PROFILE_PRODUCTION, 1ULL, 1000000ULL, 0ULL, test_mock_overflow_verifier_cb, &verifier_state), CQ0D_CTX_OK);
     ASSERT_EQ_U64(prime_prod_sensors(&store, 1ULL, 1000ULL), 0);
 
     for (i = 0U; i < CQ0D_MAX_PROCESS_CONTEXTS; ++i) {
@@ -1812,10 +1857,13 @@ static int test_overflow_history_truncation_and_epoch_reconciliation(void)
     cq0d_decision_result_t res;
     const cq0d_process_context_t *ctx_active;
     const cq0d_process_context_t *ctx_post;
+    test_mock_verifier_state_t verifier_state;
     uint32_t i;
 
     seq_tracker_init(&seq);
-    ASSERT_EQ_U64(cq0d_context_store_init(&store, 1ULL, 1000000ULL), CQ0D_CTX_OK);
+    memset(&verifier_state, 0, sizeof(verifier_state));
+    verifier_state.allow = true;
+    ASSERT_EQ_U64(cq0d_context_store_init_with_verifier(&store, CQ0D_PROFILE_PRODUCTION, 1ULL, 1000000ULL, 0ULL, test_mock_overflow_verifier_cb, &verifier_state), CQ0D_CTX_OK);
     ASSERT_EQ_U64(prime_prod_sensors(&store, 1ULL, 1000ULL), 0);
 
     for (i = 0U; i < CQ0D_MAX_PROCESS_CONTEXTS; ++i) {
@@ -1867,17 +1915,9 @@ static int test_overflow_history_truncation_and_epoch_reconciliation(void)
     ASSERT_EQ_U64(res.action, CQ0D_ACTION_ABSTAIN);
     ASSERT_EQ_U64(res.reason_code, CQ0D_REASON_ABSTAIN_CAPACITY_OVERFLOW);
 
-    /* Authoritative reconciliation requires registered trusted verifier + bound evidence */
+    /* Authoritative reconciliation using pre-registered mock verifier + bound evidence */
     {
-        test_verifier_state_t verifier_state;
         cq0d_overflow_reconciliation_evidence_t rec_ev;
-        memset(&verifier_state, 0, sizeof(verifier_state));
-        verifier_state.allow = true;
-
-        rec_ev = make_valid_reconcile_evidence(&store, 2ULL, 1ULL, 6000ULL);
-        ASSERT_EQ_U64(cq0d_context_reconcile_overflow_epoch(&store, &rec_ev), CQ0D_CTX_ERR_VERIFIER_UNAVAILABLE);
-
-        ASSERT_EQ_U64(cq0d_context_register_overflow_verifier(&store, test_overflow_verifier_cb, &verifier_state), CQ0D_CTX_OK);
 
         rec_ev = make_valid_reconcile_evidence(&store, 1ULL, 1ULL, 6000ULL);
         ASSERT_EQ_U64(cq0d_context_reconcile_overflow_epoch(&store, &rec_ev), CQ0D_CTX_ERR_RECOVERY_PRECONDITION);
@@ -2180,12 +2220,13 @@ static int test_store_invariant_checks_for_stage_b112_fields(void)
 
 static int test_b1121_overflow_reconciliation_evidence_and_verifier_trust(void)
 {
+    cq0d_context_store_t store_unverified;
     cq0d_context_store_t store;
     seq_tracker_t seq;
     cq0d_process_lifetime_id_t first_proc = make_proc_id(7000U, 0x70000ULL, 1ULL, 1000ULL);
     cq0d_process_lifetime_id_t overflow_procs[20];
     cq0d_overflow_reconciliation_evidence_t ev_rec;
-    test_verifier_state_t verifier_state;
+    test_mock_verifier_state_t verifier_state;
     cq0d_event_t ev;
     uint32_t i;
 
@@ -2195,7 +2236,28 @@ static int test_b1121_overflow_reconciliation_evidence_and_verifier_trust(void)
     verifier_state.required_session_id = 1ULL;
     verifier_state.required_epoch = 2ULL;
 
+    /* 1. Unregistered verifier store remains fail-closed (VERIFIER_UNAVAILABLE) */
+    ASSERT_EQ_U64(cq0d_context_store_init(&store_unverified, 1ULL, 1000000ULL), CQ0D_CTX_OK);
+    for (i = 0U; i < CQ0D_MAX_PROCESS_CONTEXTS; ++i) {
+        cq0d_process_lifetime_id_t p = make_proc_id(7000U + i, 0x70000ULL + i, 1ULL + i, 1000ULL + i);
+        ev = make_prod_event(1ULL, 1ULL + i, seq_next(&seq, CQ0D_SOURCE_PROCESS_NOTIFY), 1000ULL + i,
+            CQ0D_EVENT_PROCESS_CREATE, CQ0D_SOURCE_PROCESS_NOTIFY, p);
+        ASSERT_EQ_U64(cq0d_context_ingest_event(&store_unverified, &ev, 1ULL, NULL), CQ0D_CTX_OK);
+    }
+    for (i = 0U; i < 20U; ++i) {
+        overflow_procs[i] = make_proc_id(9000U + i, 0x90000ULL + i, 100ULL + i, 3000ULL + i);
+        ev = make_prod_event(1ULL, 200ULL + i, seq_next(&seq, CQ0D_SOURCE_PROCESS_NOTIFY), 3000ULL + i,
+            CQ0D_EVENT_PROCESS_CREATE, CQ0D_SOURCE_PROCESS_NOTIFY, overflow_procs[i]);
+        ASSERT_EQ_U64(cq0d_context_ingest_event(&store_unverified, &ev, 1ULL, NULL), CQ0D_CTX_ERR_CAPACITY_EXHAUSTED);
+    }
+    ev_rec = make_valid_reconcile_evidence(&store_unverified, 2ULL, 1ULL, 5000ULL);
+    ASSERT_EQ_U64(cq0d_context_reconcile_overflow_epoch(&store_unverified, &ev_rec), CQ0D_CTX_ERR_VERIFIER_UNAVAILABLE);
+    ASSERT_TRUE(store_unverified.overflow_history_truncated && store_unverified.capacity_degraded);
+
+    /* 2. Pre-activation verifier registration validates evidence & claims strictly */
+    seq_tracker_init(&seq);
     ASSERT_EQ_U64(cq0d_context_store_init(&store, 1ULL, 1000000ULL), CQ0D_CTX_OK);
+    ASSERT_EQ_U64(cq0d_context_register_overflow_verifier(&store, test_mock_overflow_verifier_cb, &verifier_state), CQ0D_CTX_OK);
 
     for (i = 0U; i < CQ0D_MAX_PROCESS_CONTEXTS; ++i) {
         cq0d_process_lifetime_id_t p = make_proc_id(7000U + i, 0x70000ULL + i, 1ULL + i, 1000ULL + i);
@@ -2221,14 +2283,9 @@ static int test_b1121_overflow_reconciliation_evidence_and_verifier_trust(void)
         ASSERT_EQ_U64(cq0d_context_ingest_event(&store, &ev, 1ULL, NULL), CQ0D_CTX_ERR_NOT_FOUND);
     }
 
-    /* Unregistered external verifier MUST fail closed and remain degraded */
-    ev_rec = make_valid_reconcile_evidence(&store, 2ULL, 1ULL, 5000ULL);
-    ASSERT_EQ_U64(cq0d_context_reconcile_overflow_epoch(&store, &ev_rec), CQ0D_CTX_ERR_VERIFIER_UNAVAILABLE);
-    ASSERT_TRUE(store.overflow_history_truncated && store.capacity_degraded);
-
-    /* Untrusted caller or rejected verifier callback MUST fail */
+    /* Rejected mock callback, untrusted caller, or missing payload MUST fail */
     verifier_state.allow = false;
-    ASSERT_EQ_U64(cq0d_context_register_overflow_verifier(&store, test_overflow_verifier_cb, &verifier_state), CQ0D_CTX_OK);
+    ev_rec = make_valid_reconcile_evidence(&store, 2ULL, 1ULL, 5000ULL);
     ASSERT_EQ_U64(cq0d_context_reconcile_overflow_epoch(&store, &ev_rec), CQ0D_CTX_ERR_VERIFIER_REJECTED);
 
     verifier_state.allow = true;
@@ -2236,7 +2293,8 @@ static int test_b1121_overflow_reconciliation_evidence_and_verifier_trust(void)
     ASSERT_EQ_U64(cq0d_context_reconcile_overflow_epoch(&store, &ev_rec), CQ0D_CTX_ERR_VERIFIER_REJECTED);
 
     ev_rec = make_valid_reconcile_evidence(&store, 2ULL, 1ULL, 5000ULL);
-    ev_rec.cryptographic_attestation_verified = false;
+    memset(ev_rec.attestation_payload, 0, sizeof(ev_rec.attestation_payload));
+    ev_rec.attestation_payload_len = 0U;
     ASSERT_EQ_U64(cq0d_context_reconcile_overflow_epoch(&store, &ev_rec), CQ0D_CTX_ERR_VERIFIER_REJECTED);
 
     /* Incomplete inventory, unterminated lifetimes, or mismatched counters fail RECOVERY_PRECONDITION */
@@ -2487,6 +2545,326 @@ static int test_b1121_semantic_store_invariant_validation(void)
     return 0;
 }
 
+static int test_b1122_verifier_authenticity_payload_and_forged_claims(void)
+{
+    cq0d_context_store_t store_prod;
+    cq0d_context_store_t store_syn;
+    seq_tracker_t seq;
+    cq0d_process_lifetime_id_t first_proc = make_proc_id(7100U, 0x71000ULL, 1ULL, 1000ULL);
+    cq0d_process_lifetime_id_t overflow_proc;
+    cq0d_overflow_reconciliation_evidence_t ev_rec;
+    test_mock_verifier_state_t verifier_state;
+    cq0d_event_t ev;
+    uint32_t i;
+
+    seq_tracker_init(&seq);
+    memset(&verifier_state, 0, sizeof(verifier_state));
+    verifier_state.allow = true;
+
+    ASSERT_EQ_U64(cq0d_context_store_init_with_verifier(&store_prod, CQ0D_PROFILE_PRODUCTION, 1ULL, 1000000ULL, 0ULL, test_mock_overflow_verifier_cb, &verifier_state), CQ0D_CTX_OK);
+
+    for (i = 0U; i < CQ0D_MAX_PROCESS_CONTEXTS; ++i) {
+        cq0d_process_lifetime_id_t p = make_proc_id(7100U + i, 0x71000ULL + i, 1ULL + i, 1000ULL + i);
+        ev = make_prod_event(1ULL, 1ULL + i, seq_next(&seq, CQ0D_SOURCE_PROCESS_NOTIFY), 1000ULL + i,
+            CQ0D_EVENT_PROCESS_CREATE, CQ0D_SOURCE_PROCESS_NOTIFY, p);
+        ASSERT_EQ_U64(cq0d_context_ingest_event(&store_prod, &ev, 1ULL, NULL), CQ0D_CTX_OK);
+    }
+
+    for (i = 0U; i < 18U; ++i) {
+        overflow_proc = make_proc_id(9100U + i, 0x91000ULL + i, 100ULL + i, 3000ULL + i);
+        ev = make_prod_event(1ULL, 200ULL + i, seq_next(&seq, CQ0D_SOURCE_PROCESS_NOTIFY), 3000ULL + i,
+            CQ0D_EVENT_PROCESS_CREATE, CQ0D_SOURCE_PROCESS_NOTIFY, overflow_proc);
+        ASSERT_EQ_U64(cq0d_context_ingest_event(&store_prod, &ev, 1ULL, NULL), CQ0D_CTX_ERR_CAPACITY_EXHAUSTED);
+    }
+
+    ev = make_prod_event(1ULL, 300ULL, seq_next(&seq, CQ0D_SOURCE_PROCESS_NOTIFY), 4000ULL,
+        CQ0D_EVENT_PROCESS_EXIT, CQ0D_SOURCE_PROCESS_NOTIFY, first_proc);
+    ASSERT_EQ_U64(cq0d_context_ingest_event(&store_prod, &ev, 1ULL, NULL), CQ0D_CTX_OK);
+
+    /* CQ0D_VERIFIER_MOCK_TEST MUST be rejected in CQ0D_PROFILE_PRODUCTION */
+    ev_rec = make_valid_reconcile_evidence(&store_prod, 2ULL, 1ULL, 5000ULL);
+    ev_rec.verifier_kind = CQ0D_VERIFIER_MOCK_TEST;
+    ASSERT_EQ_U64(cq0d_context_reconcile_overflow_epoch(&store_prod, &ev_rec), CQ0D_CTX_ERR_VERIFIER_REJECTED);
+
+    /* Non-zero trailing payload bytes & out-of-range length rejected as INVALID_ARG */
+    ev_rec = make_valid_reconcile_evidence(&store_prod, 2ULL, 1ULL, 5000ULL);
+    ev_rec.attestation_payload[CQ0D_MAX_ATTESTATION_PAYLOAD_BYTES - 1U] = 0xAAU;
+    ASSERT_EQ_U64(cq0d_context_reconcile_overflow_epoch(&store_prod, &ev_rec), CQ0D_CTX_ERR_INVALID_ARG);
+
+    ev_rec = make_valid_reconcile_evidence(&store_prod, 2ULL, 1ULL, 5000ULL);
+    ev_rec.attestation_payload_len = CQ0D_MAX_ATTESTATION_PAYLOAD_BYTES + 1U;
+    ASSERT_EQ_U64(cq0d_context_reconcile_overflow_epoch(&store_prod, &ev_rec), CQ0D_CTX_ERR_INVALID_ARG);
+
+    /* Tampered payload content fails mock verifier check */
+    ev_rec = make_valid_reconcile_evidence(&store_prod, 2ULL, 1ULL, 5000ULL);
+    ev_rec.attestation_payload[0] = (uint8_t)'X';
+    ASSERT_EQ_U64(cq0d_context_reconcile_overflow_epoch(&store_prod, &ev_rec), CQ0D_CTX_ERR_VERIFIER_REJECTED);
+
+    /* Forged verifier claims (even if caller sent true booleans!) MUST be rejected */
+    ev_rec = make_valid_reconcile_evidence(&store_prod, 2ULL, 1ULL, 5000ULL);
+    verifier_state.forge_bad_claims_unauthenticated = true;
+    ASSERT_EQ_U64(cq0d_context_reconcile_overflow_epoch(&store_prod, &ev_rec), CQ0D_CTX_ERR_VERIFIER_REJECTED);
+    verifier_state.forge_bad_claims_unauthenticated = false;
+
+    verifier_state.forge_bad_claims_session = true;
+    ASSERT_EQ_U64(cq0d_context_reconcile_overflow_epoch(&store_prod, &ev_rec), CQ0D_CTX_ERR_VERIFIER_REJECTED);
+    verifier_state.forge_bad_claims_session = false;
+
+    verifier_state.forge_bad_claims_prev_epoch = true;
+    ASSERT_EQ_U64(cq0d_context_reconcile_overflow_epoch(&store_prod, &ev_rec), CQ0D_CTX_ERR_VERIFIER_REJECTED);
+    verifier_state.forge_bad_claims_prev_epoch = false;
+
+    verifier_state.forge_bad_claims_active_slots = true;
+    ASSERT_EQ_U64(cq0d_context_reconcile_overflow_epoch(&store_prod, &ev_rec), CQ0D_CTX_ERR_VERIFIER_REJECTED);
+    verifier_state.forge_bad_claims_active_slots = false;
+
+    verifier_state.forge_bad_claims_rejections = true;
+    ASSERT_EQ_U64(cq0d_context_reconcile_overflow_epoch(&store_prod, &ev_rec), CQ0D_CTX_ERR_VERIFIER_REJECTED);
+    verifier_state.forge_bad_claims_rejections = false;
+
+    verifier_state.forge_bad_claims_incomplete = true;
+    ASSERT_EQ_U64(cq0d_context_reconcile_overflow_epoch(&store_prod, &ev_rec), CQ0D_CTX_ERR_VERIFIER_REJECTED);
+    verifier_state.forge_bad_claims_incomplete = false;
+
+    ASSERT_TRUE(store_prod.capacity_degraded && store_prod.overflow_history_truncated);
+
+    /* Explicit MOCK_TEST verifier_kind is only allowed on SYNTHETIC_TEST profile */
+    seq_tracker_init(&seq);
+    ASSERT_EQ_U64(cq0d_context_store_init_with_verifier(&store_syn, CQ0D_PROFILE_SYNTHETIC_TEST, 1ULL, 1000000ULL, 0ULL, test_mock_overflow_verifier_cb, &verifier_state), CQ0D_CTX_OK);
+    for (i = 0U; i < CQ0D_MAX_PROCESS_CONTEXTS; ++i) {
+        cq0d_process_lifetime_id_t p = make_proc_id(7200U + i, 0x72000ULL + i, 1ULL + i, 1000ULL + i);
+        ev = make_prod_event(1ULL, 1ULL + i, seq_next(&seq, CQ0D_SOURCE_SYNTHETIC_HARNESS), 1000ULL + i,
+            CQ0D_EVENT_PROCESS_CREATE, CQ0D_SOURCE_SYNTHETIC_HARNESS, p);
+        ev.evidence_flags |= CQ0D_EVIDENCE_SYNTHETIC_FIXTURE;
+        ASSERT_EQ_U64(cq0d_context_ingest_event(&store_syn, &ev, 1ULL, NULL), CQ0D_CTX_OK);
+    }
+    overflow_proc = make_proc_id(9900U, 0x99900ULL, 99ULL, 3000ULL);
+    ev = make_prod_event(1ULL, 200ULL, seq_next(&seq, CQ0D_SOURCE_SYNTHETIC_HARNESS), 3000ULL,
+        CQ0D_EVENT_PROCESS_CREATE, CQ0D_SOURCE_SYNTHETIC_HARNESS, overflow_proc);
+    ev.evidence_flags |= CQ0D_EVIDENCE_SYNTHETIC_FIXTURE;
+    ASSERT_EQ_U64(cq0d_context_ingest_event(&store_syn, &ev, 1ULL, NULL), CQ0D_CTX_ERR_CAPACITY_EXHAUSTED);
+
+    ev = make_prod_event(1ULL, 201ULL, seq_next(&seq, CQ0D_SOURCE_SYNTHETIC_HARNESS), 3100ULL,
+        CQ0D_EVENT_PROCESS_EXIT, CQ0D_SOURCE_SYNTHETIC_HARNESS, make_proc_id(7200U, 0x72000ULL, 1ULL, 1000ULL));
+    ev.evidence_flags |= CQ0D_EVIDENCE_SYNTHETIC_FIXTURE;
+    ASSERT_EQ_U64(cq0d_context_ingest_event(&store_syn, &ev, 1ULL, NULL), CQ0D_CTX_OK);
+
+    ev_rec = make_valid_reconcile_evidence(&store_syn, 2ULL, 1ULL, 5000ULL);
+    ev_rec.verifier_kind = CQ0D_VERIFIER_MOCK_TEST;
+    ASSERT_EQ_U64(cq0d_context_reconcile_overflow_epoch(&store_syn, &ev_rec), CQ0D_CTX_OK);
+    return 0;
+}
+
+static int test_b1122_verifier_registration_lifecycle_and_integrity(void)
+{
+    cq0d_context_store_t store;
+    cq0d_context_store_t store_late;
+    cq0d_context_store_t corrupt;
+    seq_tracker_t seq;
+    test_mock_verifier_state_t verifier_a;
+    test_mock_verifier_state_t verifier_b;
+    cq0d_overflow_reconciliation_evidence_t ev_rec;
+    cq0d_process_lifetime_id_t first_proc = make_proc_id(7300U, 0x73000ULL, 1ULL, 1000ULL);
+    cq0d_process_lifetime_id_t overflow_proc = make_proc_id(9300U, 0x93000ULL, 99ULL, 3000ULL);
+    cq0d_event_t ev;
+    uint32_t i;
+
+    seq_tracker_init(&seq);
+    memset(&verifier_a, 0, sizeof(verifier_a));
+    memset(&verifier_b, 0, sizeof(verifier_b));
+    verifier_a.allow = true;
+    verifier_b.allow = true;
+
+    /* 1. Reject inconsistent fn/ctx pairs during trusted init and pre-activation registration */
+    ASSERT_EQ_U64(cq0d_context_store_init_with_verifier(&store, CQ0D_PROFILE_PRODUCTION, 1ULL, 1000000ULL, 0ULL, NULL, &verifier_a), CQ0D_CTX_ERR_INVALID_ARG);
+    ASSERT_EQ_U64(cq0d_context_store_init_with_verifier(&store, CQ0D_PROFILE_PRODUCTION, 1ULL, 1000000ULL, 0ULL, test_mock_overflow_verifier_cb, NULL), CQ0D_CTX_ERR_INVALID_ARG);
+
+    ASSERT_EQ_U64(cq0d_context_store_init(&store, 1ULL, 1000000ULL), CQ0D_CTX_OK);
+    ASSERT_EQ_U64(cq0d_context_register_overflow_verifier(&store, NULL, &verifier_a), CQ0D_CTX_ERR_INVALID_ARG);
+    ASSERT_EQ_U64(cq0d_context_register_overflow_verifier(&store, test_mock_overflow_verifier_cb, NULL), CQ0D_CTX_ERR_INVALID_ARG);
+    ASSERT_EQ_U64(cq0d_context_register_overflow_verifier(&store, NULL, NULL), CQ0D_CTX_ERR_INVALID_ARG);
+    ASSERT_EQ_U64(cq0d_context_unregister_overflow_verifier(&store), CQ0D_CTX_ERR_RECOVERY_PRECONDITION);
+
+    /* Register validly pre-activation; immediate second registration / replacement blocked */
+    ASSERT_EQ_U64(cq0d_context_register_overflow_verifier(&store, test_mock_overflow_verifier_cb, &verifier_a), CQ0D_CTX_OK);
+    ASSERT_TRUE(store.verifier_registered);
+    ASSERT_EQ_U64(cq0d_context_register_overflow_verifier(&store, test_mock_overflow_verifier_cb, &verifier_b), CQ0D_CTX_ERR_VERIFIER_LOCKED);
+
+    /* 2. Corrupt pointer/flag combinations detected by cq0d_context_store_is_valid */
+    corrupt = store;
+    corrupt.overflow_verifier = NULL;
+    ASSERT_TRUE(!cq0d_context_store_is_valid(&corrupt));
+
+    corrupt = store;
+    corrupt.overflow_verifier_ctx = NULL;
+    ASSERT_TRUE(!cq0d_context_store_is_valid(&corrupt));
+
+    corrupt = store;
+    corrupt.verifier_registered = false;
+    ASSERT_TRUE(!cq0d_context_store_is_valid(&corrupt));
+
+    corrupt = store;
+    corrupt.verifier_registered = false;
+    corrupt.overflow_verifier = NULL;
+    ASSERT_TRUE(!cq0d_context_store_is_valid(&corrupt)); /* overflow_verifier_ctx still non-NULL */
+
+    corrupt = store;
+    corrupt.padding[0] = 1U;
+    ASSERT_TRUE(!cq0d_context_store_is_valid(&corrupt));
+
+    /* 3. Post-activation registration on unverified store rejected (VERIFIER_LOCKED) */
+    ASSERT_EQ_U64(cq0d_context_store_init(&store_late, 1ULL, 1000000ULL), CQ0D_CTX_OK);
+    ASSERT_EQ_U64(cq0d_context_record_agent_heartbeat(&store_late, 1ULL, 1000ULL), CQ0D_CTX_OK);
+    ASSERT_EQ_U64(cq0d_context_register_overflow_verifier(&store_late, test_mock_overflow_verifier_cb, &verifier_a), CQ0D_CTX_ERR_VERIFIER_LOCKED);
+
+    /* 4. Unregistration refused while unresolved overflow exists; replacement rejected after activation */
+    for (i = 0U; i < CQ0D_MAX_PROCESS_CONTEXTS; ++i) {
+        cq0d_process_lifetime_id_t p = make_proc_id(7300U + i, 0x73000ULL + i, 1ULL + i, 1000ULL + i);
+        ev = make_prod_event(1ULL, 1ULL + i, seq_next(&seq, CQ0D_SOURCE_PROCESS_NOTIFY), 1000ULL + i,
+            CQ0D_EVENT_PROCESS_CREATE, CQ0D_SOURCE_PROCESS_NOTIFY, p);
+        ASSERT_EQ_U64(cq0d_context_ingest_event(&store, &ev, 1ULL, NULL), CQ0D_CTX_OK);
+    }
+    ev = make_prod_event(1ULL, 200ULL, seq_next(&seq, CQ0D_SOURCE_PROCESS_NOTIFY), 3000ULL,
+        CQ0D_EVENT_PROCESS_CREATE, CQ0D_SOURCE_PROCESS_NOTIFY, overflow_proc);
+    ASSERT_EQ_U64(cq0d_context_ingest_event(&store, &ev, 1ULL, NULL), CQ0D_CTX_ERR_CAPACITY_EXHAUSTED);
+
+    ASSERT_EQ_U64(cq0d_context_register_overflow_verifier(&store, test_mock_overflow_verifier_cb, &verifier_b), CQ0D_CTX_ERR_VERIFIER_LOCKED);
+    ASSERT_EQ_U64(cq0d_context_unregister_overflow_verifier(&store), CQ0D_CTX_ERR_RECOVERY_PRECONDITION);
+
+    /* After resolving overflow legitimately, unregistration succeeds & leaves store fail-closed */
+    ev = make_prod_event(1ULL, 201ULL, seq_next(&seq, CQ0D_SOURCE_PROCESS_NOTIFY), 3100ULL,
+        CQ0D_EVENT_PROCESS_EXIT, CQ0D_SOURCE_PROCESS_NOTIFY, first_proc);
+    ASSERT_EQ_U64(cq0d_context_ingest_event(&store, &ev, 1ULL, NULL), CQ0D_CTX_OK);
+    ev_rec = make_valid_reconcile_evidence(&store, 2ULL, 1ULL, 4000ULL);
+    ASSERT_EQ_U64(cq0d_context_reconcile_overflow_epoch(&store, &ev_rec), CQ0D_CTX_OK);
+
+    ASSERT_EQ_U64(cq0d_context_unregister_overflow_verifier(&store), CQ0D_CTX_OK);
+    ASSERT_TRUE(!store.verifier_registered && (store.overflow_verifier == NULL));
+    ASSERT_EQ_U64(cq0d_context_reconcile_overflow_epoch(&store, &ev_rec), CQ0D_CTX_ERR_VERIFIER_UNAVAILABLE);
+    ASSERT_EQ_U64(cq0d_context_register_overflow_verifier(&store, test_mock_overflow_verifier_cb, &verifier_b), CQ0D_CTX_ERR_VERIFIER_LOCKED);
+    return 0;
+}
+
+static int test_b1122_non_bypassable_capacity_degradation_policy(void)
+{
+    cq0d_context_store_t store;
+    seq_tracker_t seq;
+    cq0d_hard_policy_t pol = make_default_policy(1ULL);
+    test_mock_verifier_state_t verifier_state;
+    cq0d_process_lifetime_id_t first_proc = make_proc_id(7400U, 0x74000ULL, 1ULL, 1000ULL);
+    cq0d_process_lifetime_id_t active_proc = make_proc_id(7401U, 0x74001ULL, 2ULL, 1001ULL);
+    cq0d_process_lifetime_id_t overflow_proc = make_proc_id(9401U, 0x94001ULL, 99ULL, 3000ULL);
+    cq0d_process_lifetime_id_t post_proc = make_proc_id(9960U, 0x99960ULL, 999ULL, 9000ULL);
+    cq0d_overflow_reconciliation_evidence_t ev_rec;
+    cq0d_event_t ev;
+    cq0d_decision_request_t req;
+    cq0d_decision_result_t res;
+    const cq0d_process_context_t *ctx_active;
+    uint32_t i;
+    uint8_t bad_bool = 2U;
+
+    seq_tracker_init(&seq);
+    memset(&verifier_state, 0, sizeof(verifier_state));
+    verifier_state.allow = true;
+
+    ASSERT_EQ_U64(cq0d_context_store_init_with_verifier(&store, CQ0D_PROFILE_PRODUCTION, 1ULL, 1000000ULL, 0ULL, test_mock_overflow_verifier_cb, &verifier_state), CQ0D_CTX_OK);
+    ASSERT_EQ_U64(prime_prod_sensors(&store, 1ULL, 1000ULL), 0);
+
+    for (i = 0U; i < CQ0D_MAX_PROCESS_CONTEXTS; ++i) {
+        cq0d_process_lifetime_id_t p = make_proc_id(7400U + i, 0x74000ULL + i, 1ULL + i, 1000ULL + i);
+        ev = make_prod_event(1ULL, 1ULL + i, seq_next(&seq, CQ0D_SOURCE_PROCESS_NOTIFY), 1000ULL + i,
+            CQ0D_EVENT_PROCESS_CREATE, CQ0D_SOURCE_PROCESS_NOTIFY, p);
+        ASSERT_EQ_U64(cq0d_context_ingest_event(&store, &ev, 1ULL, NULL), CQ0D_CTX_OK);
+    }
+    ev = make_prod_event(1ULL, 200ULL, seq_next(&seq, CQ0D_SOURCE_PROCESS_NOTIFY), 3000ULL,
+        CQ0D_EVENT_PROCESS_CREATE, CQ0D_SOURCE_PROCESS_NOTIFY, overflow_proc);
+    ASSERT_EQ_U64(cq0d_context_ingest_event(&store, &ev, 1ULL, NULL), CQ0D_CTX_ERR_CAPACITY_EXHAUSTED);
+
+    /* Event for active clean-lineage root process while store is capacity_degraded */
+    ev = make_prod_event(1ULL, 300ULL, seq_next(&seq, CQ0D_SOURCE_NETWORK_WFP_ALE), 3500ULL,
+        CQ0D_EVENT_CONNECTION_ATTEMPT, CQ0D_SOURCE_NETWORK_WFP_ALE, active_proc);
+    ev.network.metadata_presence = CQ0D_PRESENCE_PRESENT;
+    ev.network.ip_version = 4U;
+    ev.network.remote_port = 443U;
+    ev.network.dest_class = CQ0D_DEST_UNAPPROVED_EXTERNAL;
+    ev.evidence_flags |= CQ0D_EVIDENCE_NET_TUPLE_VALID;
+
+    /* 1. abstain_on_incomplete_telemetry = false MUST NOT bypass capacity degradation */
+    pol.abstain_on_incomplete_telemetry = false;
+    pol.allow_unresolved_lineage_override = true;
+    pol.allow_capacity_degradation_override = false;
+    req = make_request(CQ0D_MODE_AUDIT_ONLY, CQ0D_PROFILE_PRODUCTION, 1ULL, 3500ULL, &ev, &store, &pol);
+    ASSERT_EQ_U64(cq0d_decision_evaluate(&req, &res), CQ0D_DECISION_OK);
+    ASSERT_EQ_U64(res.action, CQ0D_ACTION_ABSTAIN);
+    ASSERT_EQ_U64(res.reason_code, CQ0D_REASON_ABSTAIN_CAPACITY_OVERFLOW);
+    ASSERT_TRUE(!res.capacity_degradation_override_applied);
+
+    /* 2. Explicit allow_capacity_degradation_override = true permits evaluation audibly */
+    pol.allow_capacity_degradation_override = true;
+    ASSERT_EQ_U64(cq0d_decision_evaluate(&req, &res), CQ0D_DECISION_OK);
+    ASSERT_EQ_U64(res.action, CQ0D_ACTION_ALLOW);
+    ASSERT_EQ_U64(res.enforcement_outcome, CQ0D_OUTCOME_NOT_ENFORCED_AUDIT_ONLY);
+    ASSERT_TRUE(res.capacity_degradation_override_applied && res.capacity_degraded);
+
+    /* SHADOW mode stays non-enforcing too */
+    req.decision_mode = CQ0D_MODE_SHADOW;
+    ASSERT_EQ_U64(cq0d_decision_evaluate(&req, &res), CQ0D_DECISION_OK);
+    ASSERT_EQ_U64(res.enforcement_outcome, CQ0D_OUTCOME_NOT_ENFORCED_SHADOW);
+
+    /* 3. Overflow-rejected lifetime STILL abstains strictly even with override = true */
+    ev.process_id = overflow_proc;
+    req = make_request(CQ0D_MODE_AUDIT_ONLY, CQ0D_PROFILE_PRODUCTION, 1ULL, 3500ULL, &ev, &store, &pol);
+    ASSERT_EQ_U64(cq0d_decision_evaluate(&req, &res), CQ0D_DECISION_OK);
+    ASSERT_EQ_U64(res.action, CQ0D_ACTION_ABSTAIN);
+    ASSERT_EQ_U64(res.reason_code, CQ0D_REASON_ABSTAIN_CAPACITY_OVERFLOW);
+
+    /* Reject corrupt bool / non-zero padding in policy */
+    memcpy(&pol.allow_capacity_degradation_override, &bad_bool, sizeof(bad_bool));
+    ASSERT_EQ_U64(cq0d_decision_evaluate(&req, &res), CQ0D_DECISION_ERR_INVALID_POLICY);
+    pol = make_default_policy(1ULL);
+    pol.padding[0] = 1U;
+    ASSERT_EQ_U64(cq0d_decision_evaluate(&req, &res), CQ0D_DECISION_ERR_INVALID_POLICY);
+    pol.padding[0] = 0U;
+
+    /* 4. Reconcile capacity: old contaminated active_proc remains incomplete, new post_proc allows cleanly */
+    ev = make_prod_event(1ULL, 400ULL, seq_next(&seq, CQ0D_SOURCE_PROCESS_NOTIFY), 4000ULL,
+        CQ0D_EVENT_PROCESS_EXIT, CQ0D_SOURCE_PROCESS_NOTIFY, first_proc);
+    ASSERT_EQ_U64(cq0d_context_ingest_event(&store, &ev, 1ULL, NULL), CQ0D_CTX_OK);
+    ev_rec = make_valid_reconcile_evidence(&store, 2ULL, 1ULL, 5000ULL);
+    ASSERT_EQ_U64(cq0d_context_reconcile_overflow_epoch(&store, &ev_rec), CQ0D_CTX_OK);
+
+    ctx_active = cq0d_context_find_by_lifetime(&store, &active_proc);
+    ASSERT_TRUE((ctx_active != NULL) && ctx_active->telemetry_incomplete);
+
+    ev = make_prod_event(1ULL, 401ULL, seq_next(&seq, CQ0D_SOURCE_NETWORK_WFP_ALE), 5100ULL,
+        CQ0D_EVENT_CONNECTION_ATTEMPT, CQ0D_SOURCE_NETWORK_WFP_ALE, active_proc);
+    ev.network.metadata_presence = CQ0D_PRESENCE_PRESENT;
+    ev.network.ip_version = 4U;
+    ev.network.remote_port = 443U;
+    ev.network.dest_class = CQ0D_DEST_UNAPPROVED_EXTERNAL;
+    ev.evidence_flags |= CQ0D_EVIDENCE_NET_TUPLE_VALID;
+    req = make_request(CQ0D_MODE_AUDIT_ONLY, CQ0D_PROFILE_PRODUCTION, 1ULL, 5100ULL, &ev, &store, &pol);
+    ASSERT_EQ_U64(cq0d_decision_evaluate(&req, &res), CQ0D_DECISION_OK);
+    ASSERT_EQ_U64(res.action, CQ0D_ACTION_ABSTAIN);
+    ASSERT_EQ_U64(res.reason_code, CQ0D_REASON_ABSTAIN_INCOMPLETE_TELEMETRY);
+
+    ev = make_prod_event(1ULL, 402ULL, seq_next(&seq, CQ0D_SOURCE_PROCESS_NOTIFY), 9000ULL,
+        CQ0D_EVENT_PROCESS_CREATE, CQ0D_SOURCE_PROCESS_NOTIFY, post_proc);
+    ASSERT_EQ_U64(cq0d_context_ingest_event(&store, &ev, 1ULL, NULL), CQ0D_CTX_OK);
+    ASSERT_EQ_U64(prime_prod_sensors(&store, 1ULL, 9000ULL), 0);
+    ev = make_prod_event(1ULL, 403ULL, seq_next(&seq, CQ0D_SOURCE_NETWORK_WFP_ALE), 9100ULL,
+        CQ0D_EVENT_CONNECTION_ATTEMPT, CQ0D_SOURCE_NETWORK_WFP_ALE, post_proc);
+    ev.network.metadata_presence = CQ0D_PRESENCE_PRESENT;
+    ev.network.ip_version = 4U;
+    ev.network.remote_port = 443U;
+    ev.network.dest_class = CQ0D_DEST_UNAPPROVED_EXTERNAL;
+    ev.evidence_flags |= CQ0D_EVIDENCE_NET_TUPLE_VALID;
+    req = make_request(CQ0D_MODE_AUDIT_ONLY, CQ0D_PROFILE_PRODUCTION, 1ULL, 9100ULL, &ev, &store, &pol);
+    ASSERT_EQ_U64(cq0d_decision_evaluate(&req, &res), CQ0D_DECISION_OK);
+    ASSERT_EQ_U64(res.action, CQ0D_ACTION_ALLOW);
+    return 0;
+}
+
 int main(void)
 {
     typedef struct test_case {
@@ -2526,14 +2904,17 @@ int main(void)
         { "test_b1121_overflow_reconciliation_evidence_and_verifier_trust", test_b1121_overflow_reconciliation_evidence_and_verifier_trust },
         { "test_b1121_epistemic_lineage_tombstone_truncation_and_policy_override", test_b1121_epistemic_lineage_tombstone_truncation_and_policy_override },
         { "test_b1121_session_bound_agent_heartbeat_and_transitions", test_b1121_session_bound_agent_heartbeat_and_transitions },
-        { "test_b1121_semantic_store_invariant_validation", test_b1121_semantic_store_invariant_validation }
+        { "test_b1121_semantic_store_invariant_validation", test_b1121_semantic_store_invariant_validation },
+        { "test_b1122_verifier_authenticity_payload_and_forged_claims", test_b1122_verifier_authenticity_payload_and_forged_claims },
+        { "test_b1122_verifier_registration_lifecycle_and_integrity", test_b1122_verifier_registration_lifecycle_and_integrity },
+        { "test_b1122_non_bypassable_capacity_degradation_policy", test_b1122_non_bypassable_capacity_degradation_policy }
     };
 
     const size_t total = sizeof(cases) / sizeof(cases[0]);
     size_t passed = 0U;
     size_t i;
 
-    printf("CQ-0D Stage B1.1.2.1 Reconciliation, Lineage & Session Closure — Synthetic Unit Tests (%zu cases)\n", total);
+    printf("CQ-0D Stage B1.1.2.2 Final Overflow Trust Contract Closure — Synthetic Unit Tests (%zu cases)\n", total);
     for (i = 0U; i < total; ++i) {
         int rc = cases[i].fn();
         if (rc != 0) {

@@ -20,7 +20,14 @@ static bool cq0d_policy_is_valid(const cq0d_hard_policy_t *policy)
         (policy->taint_mode < CQ0D_TAINT_MODE_STICKY_LIFETIME) ||
         (policy->taint_mode > CQ0D_TAINT_MODE_HYBRID_FLOOR_STICKY) ||
         ((policy->replay_truncation_policy != CQ0D_REPLAY_POLICY_SEQUENCE_BOUNDED_AFTER_WINDOW) &&
-         (policy->replay_truncation_policy != CQ0D_REPLAY_POLICY_ABSTAIN_UNTIL_EPOCH_ROTATION))) {
+         (policy->replay_truncation_policy != CQ0D_REPLAY_POLICY_ABSTAIN_UNTIL_EPOCH_ROTATION)) ||
+        (policy->padding[0] != 0U) ||
+        (policy->padding[1] != 0U) ||
+        (policy->padding[2] != 0U) ||
+        (policy->padding[3] != 0U) ||
+        (policy->padding[4] != 0U) ||
+        (policy->padding[5] != 0U) ||
+        (policy->padding[6] != 0U)) {
         return false;
     }
 
@@ -31,7 +38,8 @@ static bool cq0d_policy_is_valid(const cq0d_hard_policy_t *policy)
            cq0d_policy_bool_valid(&policy->abstain_on_incomplete_telemetry) &&
            cq0d_policy_bool_valid(&policy->abstain_on_expired_taint) &&
            cq0d_policy_bool_valid(&policy->abstain_on_replay_truncation) &&
-           cq0d_policy_bool_valid(&policy->allow_unresolved_lineage_override);
+           cq0d_policy_bool_valid(&policy->allow_unresolved_lineage_override) &&
+           cq0d_policy_bool_valid(&policy->allow_capacity_degradation_override);
 }
 
 static bool cq0d_has_unsupported_coverage(uint32_t coverage_flags)
@@ -580,17 +588,19 @@ cq0d_decision_status_t cq0d_decision_evaluate(
         return CQ0D_DECISION_OK;
     }
 
-    if ((request->store->capacity_degraded || request->store->overflow_history_truncated) &&
-        request->policy->abstain_on_incomplete_telemetry) {
-        cq0d_finalize_result(
-            out_result,
-            CQ0D_ACTION_ABSTAIN,
-            CQ0D_REASON_ABSTAIN_CAPACITY_OVERFLOW,
-            CQ0D_CERTAINTY_UNCERTAIN_OR_DEGRADED,
-            0U,
-            request->event,
-            ctx);
-        return CQ0D_DECISION_OK;
+    if (request->store->capacity_degraded || request->store->overflow_history_truncated) {
+        if (!request->policy->allow_capacity_degradation_override) {
+            cq0d_finalize_result(
+                out_result,
+                CQ0D_ACTION_ABSTAIN,
+                CQ0D_REASON_ABSTAIN_CAPACITY_OVERFLOW,
+                CQ0D_CERTAINTY_UNCERTAIN_OR_DEGRADED,
+                0U,
+                request->event,
+                ctx);
+            return CQ0D_DECISION_OK;
+        }
+        out_result->capacity_degradation_override_applied = true;
     }
 
     if (unsupported_coverage && request->policy->abstain_on_incomplete_telemetry) {
