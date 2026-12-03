@@ -124,6 +124,64 @@ static int prime_prod_sensors(cq0d_context_store_t *store, uint64_t session_id, 
     return 0;
 }
 
+typedef struct test_verifier_state {
+    uint32_t calls;
+    bool allow;
+    uint64_t required_session_id;
+    uint64_t required_epoch;
+} test_verifier_state_t;
+
+static bool test_overflow_verifier_cb(
+    const cq0d_overflow_reconciliation_evidence_t *evidence,
+    void *verifier_ctx)
+{
+    const test_verifier_state_t *state = (const test_verifier_state_t *)verifier_ctx;
+    test_verifier_state_t *mutable_state = (test_verifier_state_t *)verifier_ctx;
+    if ((evidence == NULL) || (state == NULL)) {
+        return false;
+    }
+
+    mutable_state->calls += 1U;
+    if (!state->allow) {
+        return false;
+    }
+    if ((state->required_session_id != 0ULL) &&
+        (evidence->session_id != state->required_session_id)) {
+        return false;
+    }
+    if ((state->required_epoch != 0ULL) &&
+        (evidence->new_overflow_epoch != state->required_epoch)) {
+        return false;
+    }
+
+    return evidence->inventory_complete &&
+           evidence->untracked_lifetimes_terminated &&
+           evidence->cryptographic_attestation_verified;
+}
+
+static cq0d_overflow_reconciliation_evidence_t make_valid_reconcile_evidence(
+    const cq0d_context_store_t *store,
+    uint64_t new_epoch,
+    uint64_t verification_generation,
+    uint64_t snapshot_timestamp_ns)
+{
+    cq0d_overflow_reconciliation_evidence_t ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.struct_size = (uint32_t)sizeof(ev);
+    ev.verifier_kind = CQ0D_VERIFIER_SIGNED_CONTROL_PLANE;
+    ev.session_id = store->active_session_id;
+    ev.expected_prev_overflow_epoch = store->overflow_epoch;
+    ev.new_overflow_epoch = new_epoch;
+    ev.verification_generation = verification_generation;
+    ev.snapshot_timestamp_ns = snapshot_timestamp_ns;
+    ev.expected_active_slots = store->active_count;
+    ev.observed_overflow_rejections = store->overflow_rejections;
+    ev.inventory_complete = true;
+    ev.untracked_lifetimes_terminated = true;
+    ev.cryptographic_attestation_verified = true;
+    return ev;
+}
+
 static cq0d_decision_request_t make_request(
     cq0d_decision_mode_t mode,
     cq0d_ingest_profile_t profile,
@@ -1809,11 +1867,33 @@ static int test_overflow_history_truncation_and_epoch_reconciliation(void)
     ASSERT_EQ_U64(res.action, CQ0D_ACTION_ABSTAIN);
     ASSERT_EQ_U64(res.reason_code, CQ0D_REASON_ABSTAIN_CAPACITY_OVERFLOW);
 
-    /* Authoritative reconciliation checks epoch monotonicity and timestamp */
-    ASSERT_EQ_U64(cq0d_context_reconcile_overflow_epoch(&store, 1ULL, 1ULL, 6000ULL), CQ0D_CTX_ERR_RECOVERY_PRECONDITION);
-    ASSERT_EQ_U64(cq0d_context_reconcile_overflow_epoch(&store, 1ULL, 2ULL, 100ULL), CQ0D_CTX_ERR_RECOVERY_PRECONDITION);
-    ASSERT_EQ_U64(cq0d_context_reconcile_overflow_epoch(&store, 2ULL, 2ULL, 6000ULL), CQ0D_CTX_ERR_SESSION_MISMATCH);
-    ASSERT_EQ_U64(cq0d_context_reconcile_overflow_epoch(&store, 1ULL, 2ULL, 6000ULL), CQ0D_CTX_OK);
+    /* Authoritative reconciliation requires registered trusted verifier + bound evidence */
+    {
+        test_verifier_state_t verifier_state;
+        cq0d_overflow_reconciliation_evidence_t rec_ev;
+        memset(&verifier_state, 0, sizeof(verifier_state));
+        verifier_state.allow = true;
+
+        rec_ev = make_valid_reconcile_evidence(&store, 2ULL, 1ULL, 6000ULL);
+        ASSERT_EQ_U64(cq0d_context_reconcile_overflow_epoch(&store, &rec_ev), CQ0D_CTX_ERR_VERIFIER_UNAVAILABLE);
+
+        ASSERT_EQ_U64(cq0d_context_register_overflow_verifier(&store, test_overflow_verifier_cb, &verifier_state), CQ0D_CTX_OK);
+
+        rec_ev = make_valid_reconcile_evidence(&store, 1ULL, 1ULL, 6000ULL);
+        ASSERT_EQ_U64(cq0d_context_reconcile_overflow_epoch(&store, &rec_ev), CQ0D_CTX_ERR_RECOVERY_PRECONDITION);
+
+        rec_ev = make_valid_reconcile_evidence(&store, 2ULL, 1ULL, 100ULL);
+        ASSERT_EQ_U64(cq0d_context_reconcile_overflow_epoch(&store, &rec_ev), CQ0D_CTX_ERR_RECOVERY_PRECONDITION);
+
+        rec_ev = make_valid_reconcile_evidence(&store, 2ULL, 1ULL, 6000ULL);
+        rec_ev.session_id = 2ULL;
+        ASSERT_EQ_U64(cq0d_context_reconcile_overflow_epoch(&store, &rec_ev), CQ0D_CTX_ERR_SESSION_MISMATCH);
+
+        rec_ev = make_valid_reconcile_evidence(&store, 2ULL, 1ULL, 6000ULL);
+        ASSERT_EQ_U64(cq0d_context_reconcile_overflow_epoch(&store, &rec_ev), CQ0D_CTX_OK);
+        ASSERT_EQ_U64(verifier_state.calls, 1ULL);
+        ASSERT_EQ_U64(store.last_verification_generation, 1ULL);
+    }
 
     ASSERT_EQ_U64(store.overflow_epoch, 2ULL);
     ASSERT_EQ_U64(store.overflow_reconciliation_count, 1U);
@@ -1917,7 +1997,7 @@ static int test_parent_lineage_resolution_and_consistency(void)
     ASSERT_TRUE(ctx->telemetry_incomplete);
     ASSERT_TRUE((ctx->incomplete_reason_flags & CQ0D_INCOMPLETE_PARENT_LINEAGE) != 0U);
 
-    /* 4. Never-observed parent preserves evidence and abstains in decision */
+    /* 4. Unavailable parent context preserves evidence and abstains in decision */
     ev = make_prod_event(1ULL, 7ULL, seq_next(&seq, CQ0D_SOURCE_PROCESS_NOTIFY), 1500ULL,
         CQ0D_EVENT_PROCESS_CREATE, CQ0D_SOURCE_PROCESS_NOTIFY, child_missing_p);
     ev.parent_presence = CQ0D_PRESENCE_PRESENT;
@@ -1925,7 +2005,7 @@ static int test_parent_lineage_resolution_and_consistency(void)
     ASSERT_EQ_U64(cq0d_context_ingest_event(&store, &ev, 1ULL, NULL), CQ0D_CTX_OK);
     ctx = cq0d_context_find_by_lifetime(&store, &child_missing_p);
     ASSERT_TRUE(ctx != NULL);
-    ASSERT_EQ_U64(ctx->lineage_status, CQ0D_LINEAGE_PARENT_NEVER_OBSERVED);
+    ASSERT_EQ_U64(ctx->lineage_status, CQ0D_LINEAGE_PARENT_CONTEXT_UNAVAILABLE);
     ASSERT_TRUE(cq0d_lifetime_id_equals(&ctx->parent_identity, &missing_parent));
     ASSERT_TRUE(ctx->telemetry_incomplete);
 
@@ -1939,7 +2019,7 @@ static int test_parent_lineage_resolution_and_consistency(void)
     ASSERT_EQ_U64(ctx->lineage_status, CQ0D_LINEAGE_PARENT_UNKNOWN_OR_UNSUPPORTED);
     ASSERT_TRUE(ctx->telemetry_incomplete);
 
-    /* Decision evaluation: linked child allows, never-observed child ABSTAINS with INCOMPLETE_LINEAGE */
+    /* Decision evaluation: linked child allows, unavailable-parent child ABSTAINS with INCOMPLETE_LINEAGE */
     ev = make_prod_event(1ULL, 20ULL, 1ULL, 2000ULL, CQ0D_EVENT_CONNECTION_ATTEMPT, CQ0D_SOURCE_NETWORK_WFP_ALE, child_linked);
     ev.network.metadata_presence = CQ0D_PRESENCE_PRESENT;
     ev.network.ip_version = 4U;
@@ -1949,12 +2029,16 @@ static int test_parent_lineage_resolution_and_consistency(void)
     req = make_request(CQ0D_MODE_AUDIT_ONLY, CQ0D_PROFILE_PRODUCTION, 1ULL, 2000ULL, &ev, &store, &pol);
     ASSERT_EQ_U64(cq0d_decision_evaluate(&req, &res), CQ0D_DECISION_OK);
     ASSERT_EQ_U64(res.lineage_status, CQ0D_LINEAGE_PARENT_LINKED);
+    ASSERT_TRUE(res.lineage_is_resolved);
+    ASSERT_TRUE(!res.lineage_override_applied);
     ASSERT_EQ_U64(res.action, CQ0D_ACTION_ALLOW);
 
     ev.process_id = child_missing_p;
     req = make_request(CQ0D_MODE_AUDIT_ONLY, CQ0D_PROFILE_PRODUCTION, 1ULL, 2000ULL, &ev, &store, &pol);
     ASSERT_EQ_U64(cq0d_decision_evaluate(&req, &res), CQ0D_DECISION_OK);
-    ASSERT_EQ_U64(res.lineage_status, CQ0D_LINEAGE_PARENT_NEVER_OBSERVED);
+    ASSERT_EQ_U64(res.lineage_status, CQ0D_LINEAGE_PARENT_CONTEXT_UNAVAILABLE);
+    ASSERT_TRUE(!res.lineage_is_resolved);
+    ASSERT_TRUE(!res.lineage_override_applied);
     ASSERT_EQ_U64(res.action, CQ0D_ACTION_ABSTAIN);
     ASSERT_EQ_U64(res.reason_code, CQ0D_REASON_ABSTAIN_INCOMPLETE_LINEAGE);
     return 0;
@@ -2094,6 +2178,315 @@ static int test_store_invariant_checks_for_stage_b112_fields(void)
     return 0;
 }
 
+static int test_b1121_overflow_reconciliation_evidence_and_verifier_trust(void)
+{
+    cq0d_context_store_t store;
+    seq_tracker_t seq;
+    cq0d_process_lifetime_id_t first_proc = make_proc_id(7000U, 0x70000ULL, 1ULL, 1000ULL);
+    cq0d_process_lifetime_id_t overflow_procs[20];
+    cq0d_overflow_reconciliation_evidence_t ev_rec;
+    test_verifier_state_t verifier_state;
+    cq0d_event_t ev;
+    uint32_t i;
+
+    seq_tracker_init(&seq);
+    memset(&verifier_state, 0, sizeof(verifier_state));
+    verifier_state.allow = true;
+    verifier_state.required_session_id = 1ULL;
+    verifier_state.required_epoch = 2ULL;
+
+    ASSERT_EQ_U64(cq0d_context_store_init(&store, 1ULL, 1000000ULL), CQ0D_CTX_OK);
+
+    for (i = 0U; i < CQ0D_MAX_PROCESS_CONTEXTS; ++i) {
+        cq0d_process_lifetime_id_t p = make_proc_id(7000U + i, 0x70000ULL + i, 1ULL + i, 1000ULL + i);
+        ev = make_prod_event(1ULL, 1ULL + i, seq_next(&seq, CQ0D_SOURCE_PROCESS_NOTIFY), 1000ULL + i,
+            CQ0D_EVENT_PROCESS_CREATE, CQ0D_SOURCE_PROCESS_NOTIFY, p);
+        ASSERT_EQ_U64(cq0d_context_ingest_event(&store, &ev, 1ULL, NULL), CQ0D_CTX_OK);
+    }
+
+    for (i = 0U; i < 20U; ++i) {
+        overflow_procs[i] = make_proc_id(9000U + i, 0x90000ULL + i, 100ULL + i, 3000ULL + i);
+        ev = make_prod_event(1ULL, 200ULL + i, seq_next(&seq, CQ0D_SOURCE_PROCESS_NOTIFY), 3000ULL + i,
+            CQ0D_EVENT_PROCESS_CREATE, CQ0D_SOURCE_PROCESS_NOTIFY, overflow_procs[i]);
+        ASSERT_EQ_U64(cq0d_context_ingest_event(&store, &ev, 1ULL, NULL), CQ0D_CTX_ERR_CAPACITY_EXHAUSTED);
+    }
+
+    /* Exit slot 0 and surviving overflow entries 4..19, leaving 0..3 evicted without exit proof */
+    ev = make_prod_event(1ULL, 300ULL, seq_next(&seq, CQ0D_SOURCE_PROCESS_NOTIFY), 4000ULL,
+        CQ0D_EVENT_PROCESS_EXIT, CQ0D_SOURCE_PROCESS_NOTIFY, first_proc);
+    ASSERT_EQ_U64(cq0d_context_ingest_event(&store, &ev, 1ULL, NULL), CQ0D_CTX_OK);
+    for (i = 4U; i < 20U; ++i) {
+        ev = make_prod_event(1ULL, 301ULL + i, seq_next(&seq, CQ0D_SOURCE_PROCESS_NOTIFY), 4100ULL + i,
+            CQ0D_EVENT_PROCESS_EXIT, CQ0D_SOURCE_PROCESS_NOTIFY, overflow_procs[i]);
+        ASSERT_EQ_U64(cq0d_context_ingest_event(&store, &ev, 1ULL, NULL), CQ0D_CTX_ERR_NOT_FOUND);
+    }
+
+    /* Unregistered external verifier MUST fail closed and remain degraded */
+    ev_rec = make_valid_reconcile_evidence(&store, 2ULL, 1ULL, 5000ULL);
+    ASSERT_EQ_U64(cq0d_context_reconcile_overflow_epoch(&store, &ev_rec), CQ0D_CTX_ERR_VERIFIER_UNAVAILABLE);
+    ASSERT_TRUE(store.overflow_history_truncated && store.capacity_degraded);
+
+    /* Untrusted caller or rejected verifier callback MUST fail */
+    verifier_state.allow = false;
+    ASSERT_EQ_U64(cq0d_context_register_overflow_verifier(&store, test_overflow_verifier_cb, &verifier_state), CQ0D_CTX_OK);
+    ASSERT_EQ_U64(cq0d_context_reconcile_overflow_epoch(&store, &ev_rec), CQ0D_CTX_ERR_VERIFIER_REJECTED);
+
+    verifier_state.allow = true;
+    ev_rec.verifier_kind = CQ0D_VERIFIER_UNTRUSTED_CALLER;
+    ASSERT_EQ_U64(cq0d_context_reconcile_overflow_epoch(&store, &ev_rec), CQ0D_CTX_ERR_VERIFIER_REJECTED);
+
+    ev_rec = make_valid_reconcile_evidence(&store, 2ULL, 1ULL, 5000ULL);
+    ev_rec.cryptographic_attestation_verified = false;
+    ASSERT_EQ_U64(cq0d_context_reconcile_overflow_epoch(&store, &ev_rec), CQ0D_CTX_ERR_VERIFIER_REJECTED);
+
+    /* Incomplete inventory, unterminated lifetimes, or mismatched counters fail RECOVERY_PRECONDITION */
+    ev_rec = make_valid_reconcile_evidence(&store, 2ULL, 1ULL, 5000ULL);
+    ev_rec.inventory_complete = false;
+    ASSERT_EQ_U64(cq0d_context_reconcile_overflow_epoch(&store, &ev_rec), CQ0D_CTX_ERR_RECOVERY_PRECONDITION);
+
+    ev_rec = make_valid_reconcile_evidence(&store, 2ULL, 1ULL, 5000ULL);
+    ev_rec.untracked_lifetimes_terminated = false;
+    ASSERT_EQ_U64(cq0d_context_reconcile_overflow_epoch(&store, &ev_rec), CQ0D_CTX_ERR_RECOVERY_PRECONDITION);
+
+    ev_rec = make_valid_reconcile_evidence(&store, 2ULL, 1ULL, 5000ULL);
+    ev_rec.expected_active_slots = 0U;
+    ASSERT_EQ_U64(cq0d_context_reconcile_overflow_epoch(&store, &ev_rec), CQ0D_CTX_ERR_RECOVERY_PRECONDITION);
+
+    ev_rec = make_valid_reconcile_evidence(&store, 2ULL, 1ULL, 5000ULL);
+    ev_rec.observed_overflow_rejections = 16U;
+    ASSERT_EQ_U64(cq0d_context_reconcile_overflow_epoch(&store, &ev_rec), CQ0D_CTX_ERR_RECOVERY_PRECONDITION);
+
+    ev_rec = make_valid_reconcile_evidence(&store, 2ULL, 1ULL, 5000ULL);
+    ev_rec.padding[0] = 1U;
+    ASSERT_EQ_U64(cq0d_context_reconcile_overflow_epoch(&store, &ev_rec), CQ0D_CTX_ERR_INVALID_ARG);
+
+    /* Valid attested evidence clears truncation & recovers capacity cleanly */
+    ev_rec = make_valid_reconcile_evidence(&store, 2ULL, 10ULL, 5000ULL);
+    ASSERT_EQ_U64(cq0d_context_reconcile_overflow_epoch(&store, &ev_rec), CQ0D_CTX_OK);
+    ASSERT_TRUE(!store.overflow_history_truncated && !store.capacity_degraded);
+    ASSERT_EQ_U64(store.overflow_epoch, 2ULL);
+    ASSERT_EQ_U64(store.last_verification_generation, 10ULL);
+
+    /* Reusing stale verification_generation fails even on epoch 3 */
+    verifier_state.required_epoch = 3ULL;
+    ev_rec = make_valid_reconcile_evidence(&store, 3ULL, 10ULL, 6000ULL);
+    ASSERT_EQ_U64(cq0d_context_reconcile_overflow_epoch(&store, &ev_rec), CQ0D_CTX_ERR_RECOVERY_PRECONDITION);
+    return 0;
+}
+
+static int test_b1121_epistemic_lineage_tombstone_truncation_and_policy_override(void)
+{
+    cq0d_context_store_t store;
+    seq_tracker_t seq;
+    cq0d_hard_policy_t pol = make_default_policy(1ULL);
+    cq0d_process_lifetime_id_t evicted_parent = make_proc_id(200U, 0x200ULL, 1ULL, 1000ULL);
+    cq0d_process_lifetime_id_t recent_parent = make_proc_id(235U, 0x200ULL + 35ULL, 36ULL, 1700ULL);
+    cq0d_process_lifetime_id_t child_evicted = make_proc_id(400U, 0x400ULL, 100ULL, 3000ULL);
+    cq0d_process_lifetime_id_t child_recent = make_proc_id(401U, 0x401ULL, 101ULL, 3100ULL);
+    cq0d_event_t ev;
+    cq0d_decision_request_t req;
+    cq0d_decision_result_t res;
+    const cq0d_process_context_t *ctx;
+    uint32_t i;
+    uint8_t bad_bool = 2U;
+
+    seq_tracker_init(&seq);
+    ASSERT_EQ_U64(cq0d_context_store_init(&store, 1ULL, 1000000ULL), CQ0D_CTX_OK);
+    ASSERT_EQ_U64(prime_prod_sensors(&store, 1ULL, 1000ULL), 0);
+
+    /* Exit 36 processes (> CQ0D_EXITED_TOMBSTONE_CAPACITY=32) -> 4 tombstone evictions */
+    for (i = 0U; i < 36U; ++i) {
+        cq0d_process_lifetime_id_t p = make_proc_id(200U + i, 0x200ULL + i, 1ULL + i, 1000ULL + (i * 20ULL));
+        ev = make_prod_event(1ULL, 1ULL + (i * 2U), seq_next(&seq, CQ0D_SOURCE_PROCESS_NOTIFY), 1000ULL + (i * 20ULL),
+            CQ0D_EVENT_PROCESS_CREATE, CQ0D_SOURCE_PROCESS_NOTIFY, p);
+        ASSERT_EQ_U64(cq0d_context_ingest_event(&store, &ev, 1ULL, NULL), CQ0D_CTX_OK);
+        ev = make_prod_event(1ULL, 2ULL + (i * 2U), seq_next(&seq, CQ0D_SOURCE_PROCESS_NOTIFY), 1010ULL + (i * 20ULL),
+            CQ0D_EVENT_PROCESS_EXIT, CQ0D_SOURCE_PROCESS_NOTIFY, p);
+        ASSERT_EQ_U64(cq0d_context_ingest_event(&store, &ev, 1ULL, NULL), CQ0D_CTX_OK);
+    }
+
+    ASSERT_TRUE(store.tombstone_history_truncated);
+    ASSERT_EQ_U64(store.tombstone_evictions, 4ULL);
+
+    /* Evicted parent tombstone resolves to PARENT_CONTEXT_UNAVAILABLE (not never-observed!) */
+    ev = make_prod_event(1ULL, 200ULL, seq_next(&seq, CQ0D_SOURCE_PROCESS_NOTIFY), 3000ULL,
+        CQ0D_EVENT_PROCESS_CREATE, CQ0D_SOURCE_PROCESS_NOTIFY, child_evicted);
+    ev.parent_presence = CQ0D_PRESENCE_PRESENT;
+    ev.parent_id = evicted_parent;
+    ASSERT_EQ_U64(cq0d_context_ingest_event(&store, &ev, 1ULL, NULL), CQ0D_CTX_OK);
+    ctx = cq0d_context_find_by_lifetime(&store, &child_evicted);
+    ASSERT_TRUE(ctx != NULL);
+    ASSERT_EQ_U64(ctx->lineage_status, CQ0D_LINEAGE_PARENT_CONTEXT_UNAVAILABLE);
+
+    /* Recent un-evicted parent resolves to PARENT_EXITED */
+    ev = make_prod_event(1ULL, 201ULL, seq_next(&seq, CQ0D_SOURCE_PROCESS_NOTIFY), 3100ULL,
+        CQ0D_EVENT_PROCESS_CREATE, CQ0D_SOURCE_PROCESS_NOTIFY, child_recent);
+    ev.parent_presence = CQ0D_PRESENCE_PRESENT;
+    ev.parent_id = recent_parent;
+    ASSERT_EQ_U64(cq0d_context_ingest_event(&store, &ev, 1ULL, NULL), CQ0D_CTX_OK);
+    ctx = cq0d_context_find_by_lifetime(&store, &child_recent);
+    ASSERT_TRUE(ctx != NULL);
+    ASSERT_EQ_U64(ctx->lineage_status, CQ0D_LINEAGE_PARENT_EXITED);
+
+    /* Setting abstain_on_incomplete_telemetry = false MUST NOT bypass incomplete lineage safety */
+    pol.abstain_on_incomplete_telemetry = false;
+    pol.allow_unresolved_lineage_override = false;
+    ev = make_prod_event(1ULL, 300ULL, 1ULL, 3500ULL, CQ0D_EVENT_CONNECTION_ATTEMPT, CQ0D_SOURCE_NETWORK_WFP_ALE, child_evicted);
+    ev.network.metadata_presence = CQ0D_PRESENCE_PRESENT;
+    ev.network.ip_version = 4U;
+    ev.network.remote_port = 443U;
+    ev.network.dest_class = CQ0D_DEST_UNAPPROVED_EXTERNAL;
+    ev.evidence_flags |= CQ0D_EVIDENCE_NET_TUPLE_VALID;
+    req = make_request(CQ0D_MODE_AUDIT_ONLY, CQ0D_PROFILE_PRODUCTION, 1ULL, 3500ULL, &ev, &store, &pol);
+    ASSERT_EQ_U64(cq0d_decision_evaluate(&req, &res), CQ0D_DECISION_OK);
+    ASSERT_EQ_U64(res.action, CQ0D_ACTION_ABSTAIN);
+    ASSERT_EQ_U64(res.reason_code, CQ0D_REASON_ABSTAIN_INCOMPLETE_LINEAGE);
+    ASSERT_TRUE(res.tombstone_history_truncated);
+    ASSERT_TRUE(!res.lineage_is_resolved && !res.lineage_override_applied);
+
+    /* Only explicit allow_unresolved_lineage_override = true permits override (auditably) */
+    pol.allow_unresolved_lineage_override = true;
+    ASSERT_EQ_U64(cq0d_decision_evaluate(&req, &res), CQ0D_DECISION_OK);
+    ASSERT_EQ_U64(res.action, CQ0D_ACTION_ALLOW);
+    ASSERT_TRUE(res.lineage_override_applied && !res.lineage_is_resolved);
+
+    /* Corrupt bool in policy rejected explicitly */
+    memcpy(&pol.allow_unresolved_lineage_override, &bad_bool, sizeof(bad_bool));
+    ASSERT_EQ_U64(cq0d_decision_evaluate(&req, &res), CQ0D_DECISION_ERR_INVALID_POLICY);
+    return 0;
+}
+
+static int test_b1121_session_bound_agent_heartbeat_and_transitions(void)
+{
+    cq0d_context_store_t store;
+    cq0d_hard_policy_t pol = make_default_policy(1ULL);
+    cq0d_process_lifetime_id_t proc = make_proc_id(9701U, 0xA701ULL, 1ULL, 1000ULL);
+    cq0d_event_t ev;
+    cq0d_decision_request_t req;
+    cq0d_decision_result_t res;
+
+    ASSERT_EQ_U64(cq0d_context_store_init(&store, 1ULL, 1000ULL), CQ0D_CTX_OK);
+    ASSERT_EQ_U64(prime_prod_sensors(&store, 1ULL, 1000ULL), 0);
+    ASSERT_EQ_U64(store.agent_heartbeat_session_id, 1ULL);
+    ASSERT_EQ_U64(cq0d_context_compute_agent_freshness(&store, 1000ULL), CQ0D_FRESHNESS_FRESH);
+
+    ev = make_prod_event(1ULL, 1ULL, 1ULL, 1000ULL, CQ0D_EVENT_PROCESS_CREATE, CQ0D_SOURCE_PROCESS_NOTIFY, proc);
+    ASSERT_EQ_U64(cq0d_context_ingest_event(&store, &ev, 1ULL, NULL), CQ0D_CTX_OK);
+
+    /* Session transition 1 -> 2 triggered by collector heartbeat clears old Agent liveness */
+    ASSERT_EQ_U64(cq0d_context_record_collector_heartbeat(&store, CQ0D_SOURCE_NETWORK_WFP_ALE, 2ULL, 2000ULL), CQ0D_CTX_OK);
+    ASSERT_EQ_U64(store.active_session_id, 2ULL);
+    ASSERT_EQ_U64(store.agent_last_heartbeat_ns, 0ULL);
+    ASSERT_EQ_U64(store.agent_heartbeat_session_id, 0ULL);
+    ASSERT_EQ_U64(cq0d_context_compute_agent_freshness(&store, 2000ULL), CQ0D_FRESHNESS_MISSING);
+    ASSERT_EQ_U64(cq0d_context_compute_source_freshness(&store, CQ0D_SOURCE_NETWORK_WFP_ALE, 2000ULL), CQ0D_FRESHNESS_FRESH);
+
+    /* Decision MUST NOT trust session-1 Agent liveness in session 2 */
+    ev = make_prod_event(2ULL, 2ULL, 1ULL, 2000ULL, CQ0D_EVENT_CONNECTION_ATTEMPT, CQ0D_SOURCE_NETWORK_WFP_ALE, proc);
+    ev.network.metadata_presence = CQ0D_PRESENCE_PRESENT;
+    ev.network.ip_version = 4U;
+    ev.network.remote_port = 443U;
+    ev.network.dest_class = CQ0D_DEST_UNAPPROVED_EXTERNAL;
+    ev.evidence_flags |= CQ0D_EVIDENCE_NET_TUPLE_VALID;
+    req = make_request(CQ0D_MODE_AUDIT_ONLY, CQ0D_PROFILE_PRODUCTION, 1ULL, 2000ULL, &ev, &store, &pol);
+    ASSERT_EQ_U64(cq0d_decision_evaluate(&req, &res), CQ0D_DECISION_OK);
+    ASSERT_EQ_U64(res.agent_freshness, CQ0D_FRESHNESS_MISSING);
+    ASSERT_EQ_U64(res.action, CQ0D_ACTION_ABSTAIN);
+    ASSERT_EQ_U64(res.reason_code, CQ0D_REASON_ABSTAIN_COLLECTOR_NOT_INITIALIZED);
+
+    /* Old session 1 Agent heartbeat rejected */
+    ASSERT_EQ_U64(cq0d_context_record_agent_heartbeat(&store, 1ULL, 2100ULL), CQ0D_CTX_ERR_SESSION_REGRESSION);
+    ASSERT_EQ_U64(cq0d_context_compute_agent_freshness(&store, 2100ULL), CQ0D_FRESHNESS_MISSING);
+
+    /* Session 2 Agent heartbeat restores current-session Agent liveness */
+    ASSERT_EQ_U64(cq0d_context_record_agent_heartbeat(&store, 2ULL, 2200ULL), CQ0D_CTX_OK);
+    ASSERT_EQ_U64(store.agent_heartbeat_session_id, 2ULL);
+    ASSERT_EQ_U64(cq0d_context_compute_agent_freshness(&store, 2200ULL), CQ0D_FRESHNESS_FRESH);
+
+    /* Session transition 2 -> 3 triggered by source event ALSO invalidates Agent liveness */
+    ev = make_prod_event(3ULL, 3ULL, 1ULL, 3000ULL, CQ0D_EVENT_CONNECTION_ATTEMPT, CQ0D_SOURCE_NETWORK_WFP_ALE, proc);
+    ev.network.metadata_presence = CQ0D_PRESENCE_PRESENT;
+    ev.network.ip_version = 4U;
+    ev.network.remote_port = 443U;
+    ev.network.dest_class = CQ0D_DEST_UNAPPROVED_EXTERNAL;
+    ev.evidence_flags |= CQ0D_EVIDENCE_NET_TUPLE_VALID;
+    ASSERT_EQ_U64(cq0d_context_ingest_event(&store, &ev, 1ULL, NULL), CQ0D_CTX_OK);
+    ASSERT_EQ_U64(store.active_session_id, 3ULL);
+    ASSERT_EQ_U64(store.agent_last_heartbeat_ns, 0ULL);
+    ASSERT_EQ_U64(store.agent_heartbeat_session_id, 0ULL);
+    ASSERT_EQ_U64(cq0d_context_compute_agent_freshness(&store, 3000ULL), CQ0D_FRESHNESS_MISSING);
+    return 0;
+}
+
+static int test_b1121_semantic_store_invariant_validation(void)
+{
+    cq0d_context_store_t store;
+    cq0d_context_store_t corrupt;
+    cq0d_process_lifetime_id_t proc = make_proc_id(9801U, 0xB801ULL, 1ULL, 1000ULL);
+    cq0d_event_t ev;
+
+    ASSERT_EQ_U64(cq0d_context_store_init(&store, 1ULL, 1000000ULL), CQ0D_CTX_OK);
+    ev = make_prod_event(1ULL, 1ULL, 1ULL, 1000ULL, CQ0D_EVENT_PROCESS_CREATE, CQ0D_SOURCE_PROCESS_NOTIFY, proc);
+    ASSERT_EQ_U64(cq0d_context_ingest_event(&store, &ev, 1ULL, NULL), CQ0D_CTX_OK);
+    ASSERT_EQ_U64(cq0d_context_record_agent_heartbeat(&store, 1ULL, 1000ULL), CQ0D_CTX_OK);
+    ASSERT_TRUE(cq0d_context_store_is_valid(&store));
+
+    /* Active context with CQ0D_LINEAGE_UNRESOLVED */
+    corrupt = store;
+    corrupt.slots[0].lineage_status = CQ0D_LINEAGE_UNRESOLVED;
+    ASSERT_TRUE(!cq0d_context_store_is_valid(&corrupt));
+
+    /* ROOT_PROCESS claiming PRESENT parent */
+    corrupt = store;
+    corrupt.slots[0].lineage_status = CQ0D_LINEAGE_ROOT_PROCESS;
+    corrupt.slots[0].parent_presence = CQ0D_PRESENCE_PRESENT;
+    ASSERT_TRUE(!cq0d_context_store_is_valid(&corrupt));
+
+    /* PARENT_LINKED with MISSING parent */
+    corrupt = store;
+    corrupt.slots[0].lineage_status = CQ0D_LINEAGE_PARENT_LINKED;
+    corrupt.slots[0].parent_presence = CQ0D_PRESENCE_MISSING;
+    ASSERT_TRUE(!cq0d_context_store_is_valid(&corrupt));
+
+    /* PARENT_CONTEXT_UNAVAILABLE without telemetry_incomplete flag */
+    corrupt = store;
+    corrupt.slots[0].lineage_status = CQ0D_LINEAGE_PARENT_CONTEXT_UNAVAILABLE;
+    corrupt.slots[0].parent_presence = CQ0D_PRESENCE_PRESENT;
+    corrupt.slots[0].parent_identity = make_proc_id(1U, 1ULL, 1ULL, 10ULL);
+    ASSERT_TRUE(!cq0d_context_store_is_valid(&corrupt));
+
+    /* Non-zero padding byte on slot or store */
+    corrupt = store;
+    corrupt.slots[0].padding[0] = 1U;
+    ASSERT_TRUE(!cq0d_context_store_is_valid(&corrupt));
+
+    corrupt = store;
+    corrupt.padding[0] = 1U;
+    ASSERT_TRUE(!cq0d_context_store_is_valid(&corrupt));
+
+    /* Agent heartbeat bound mismatch */
+    corrupt = store;
+    corrupt.agent_heartbeat_session_id = 0ULL;
+    ASSERT_TRUE(!cq0d_context_store_is_valid(&corrupt));
+
+    corrupt = store;
+    corrupt.agent_last_heartbeat_ns = 0ULL;
+    ASSERT_TRUE(!cq0d_context_store_is_valid(&corrupt));
+
+    /* Tombstone truncation inconsistency */
+    corrupt = store;
+    corrupt.tombstone_history_truncated = true;
+    ASSERT_TRUE(!cq0d_context_store_is_valid(&corrupt));
+
+    /* Stream health vs store stream_telemetry_incomplete inconsistency */
+    corrupt = store;
+    corrupt.source_streams[CQ0D_SOURCE_FILE_MINIFILTER].health_state = CQ0D_STREAM_DEGRADED_GAP;
+    corrupt.source_streams[CQ0D_SOURCE_FILE_MINIFILTER].has_unexplained_gap = true;
+    corrupt.source_streams[CQ0D_SOURCE_FILE_MINIFILTER].historical_gap_recorded = true;
+    ASSERT_TRUE(!cq0d_context_store_is_valid(&corrupt));
+    return 0;
+}
+
 int main(void)
 {
     typedef struct test_case {
@@ -2129,14 +2522,18 @@ int main(void)
         { "test_parent_lineage_resolution_and_consistency", test_parent_lineage_resolution_and_consistency },
         { "test_recovery_strict_session_binding_and_interruption", test_recovery_strict_session_binding_and_interruption },
         { "test_independent_agent_vs_source_heartbeat_semantics", test_independent_agent_vs_source_heartbeat_semantics },
-        { "test_store_invariant_checks_for_stage_b112_fields", test_store_invariant_checks_for_stage_b112_fields }
+        { "test_store_invariant_checks_for_stage_b112_fields", test_store_invariant_checks_for_stage_b112_fields },
+        { "test_b1121_overflow_reconciliation_evidence_and_verifier_trust", test_b1121_overflow_reconciliation_evidence_and_verifier_trust },
+        { "test_b1121_epistemic_lineage_tombstone_truncation_and_policy_override", test_b1121_epistemic_lineage_tombstone_truncation_and_policy_override },
+        { "test_b1121_session_bound_agent_heartbeat_and_transitions", test_b1121_session_bound_agent_heartbeat_and_transitions },
+        { "test_b1121_semantic_store_invariant_validation", test_b1121_semantic_store_invariant_validation }
     };
 
     const size_t total = sizeof(cases) / sizeof(cases[0]);
     size_t passed = 0U;
     size_t i;
 
-    printf("CQ-0D Stage B1.1.2 Trust Boundary Closure & Lineage Integrity — Synthetic Unit Tests (%zu cases)\n", total);
+    printf("CQ-0D Stage B1.1.2.1 Reconciliation, Lineage & Session Closure — Synthetic Unit Tests (%zu cases)\n", total);
     for (i = 0U; i < total; ++i) {
         int rc = cases[i].fn();
         if (rc != 0) {

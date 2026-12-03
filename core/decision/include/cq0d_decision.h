@@ -22,7 +22,7 @@ typedef enum cq0d_decision_mode {
 
 /**
  * Distinguishes an evaluation's proposed verdict from actual OS execution.
- * Stage B1.1.2 never performs OS blocking; enforcement remains AUDIT_ONLY/SHADOW.
+ * Stage B1.1.2.1 never performs OS blocking; enforcement remains AUDIT_ONLY/SHADOW.
  */
 typedef enum cq0d_enforcement_outcome {
     CQ0D_OUTCOME_INVALID = 0,
@@ -116,7 +116,8 @@ typedef struct cq0d_hard_policy {
     bool abstain_on_incomplete_telemetry;
     bool abstain_on_expired_taint;
     bool abstain_on_replay_truncation;
-    uint8_t padding[1];
+    /* Must NOT be bypassed by abstain_on_incomplete_telemetry; default false. */
+    bool allow_unresolved_lineage_override;
 } cq0d_hard_policy_t;
 
 typedef struct cq0d_floor_eval {
@@ -172,10 +173,13 @@ typedef struct cq0d_decision_result {
     bool context_telemetry_incomplete;
     bool evidence_history_truncated;
     bool replay_history_truncated;
+    bool tombstone_history_truncated;
     bool capacity_degraded;
-    bool confidence_is_calibrated; /* Always false in Stage B1.1.2 */
+    bool lineage_is_resolved;
+    bool lineage_override_applied;
+    bool confidence_is_calibrated; /* Always false in Stage B1.1.2.1 */
     bool is_synthetic_evaluation;
-    uint8_t reserved[1];
+    uint8_t reserved[6];
 } cq0d_decision_result_t;
 
 cq0d_floor_eval_t cq0d_eval_hard_policy_floor(

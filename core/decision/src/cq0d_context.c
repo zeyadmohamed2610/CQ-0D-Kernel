@@ -8,6 +8,15 @@ static bool cq0d_ctx_bool_valid(const bool *flag)
     return (raw == 0U) || (raw == 1U);
 }
 
+static bool cq0d_lifetime_id_is_zero(const cq0d_process_lifetime_id_t *id)
+{
+    return (id->object_instance_tag == 0ULL) &&
+           (id->creation_seq == 0ULL) &&
+           (id->start_time_ns == 0ULL) &&
+           (id->pid == 0U) &&
+           (id->reserved == 0U);
+}
+
 static void cq0d_sat_inc_u32(uint32_t *counter)
 {
     if (*counter < UINT32_MAX) {
@@ -86,6 +95,7 @@ bool cq0d_context_store_is_valid(const cq0d_context_store_t *store)
 {
     uint32_t i;
     uint32_t counted_active = 0U;
+    bool any_stream_degraded = false;
 
     if (store == NULL) {
         return false;
@@ -105,15 +115,97 @@ bool cq0d_context_store_is_valid(const cq0d_context_store_t *store)
         (store->overflow_count > CQ0D_OVERFLOW_TRACK_CAPACITY) ||
         (store->replay_epoch == 0ULL) ||
         (store->overflow_epoch == 0ULL) ||
-        (store->collector_stale_threshold_ns == 0ULL)) {
+        (store->collector_stale_threshold_ns == 0ULL) ||
+        !cq0d_ctx_bool_valid(&store->stream_telemetry_incomplete) ||
+        !cq0d_ctx_bool_valid(&store->replay_history_truncated) ||
+        !cq0d_ctx_bool_valid(&store->tombstone_history_truncated) ||
+        !cq0d_ctx_bool_valid(&store->capacity_degraded) ||
+        !cq0d_ctx_bool_valid(&store->overflow_history_truncated) ||
+        (store->padding[0] != 0U) ||
+        (store->padding[1] != 0U) ||
+        (store->padding[2] != 0U)) {
+        return false;
+    }
+
+    if ((store->tombstone_history_truncated != (store->tombstone_evictions > 0ULL)) ||
+        (store->tombstone_history_truncated &&
+         (store->tombstone_count != CQ0D_EXITED_TOMBSTONE_CAPACITY))) {
+        return false;
+    }
+
+    for (i = 0U; i < store->tombstone_count; ++i) {
+        if (!cq0d_lifetime_id_is_valid(&store->exited_tombstones[i])) {
+            return false;
+        }
+    }
+
+    if (store->replay_history_truncated &&
+        ((store->replay_window_evictions == 0ULL) ||
+         (store->replay_count != CQ0D_REPLAY_WINDOW_CAPACITY))) {
+        return false;
+    }
+
+    if (store->overflow_history_truncated &&
+        ((store->overflow_count != CQ0D_OVERFLOW_TRACK_CAPACITY) ||
+         !store->capacity_degraded)) {
+        return false;
+    }
+
+    if ((store->overflow_evicted_active_count > 0U) &&
+        (!store->overflow_history_truncated || !store->capacity_degraded)) {
+        return false;
+    }
+
+    if (store->agent_last_heartbeat_ns == 0ULL) {
+        if (store->agent_heartbeat_session_id != 0ULL) {
+            return false;
+        }
+    } else if ((store->active_session_id == 0ULL) ||
+               (store->agent_heartbeat_session_id != store->active_session_id)) {
         return false;
     }
 
     for (i = 0U; i < CQ0D_SOURCE_STREAM_SLOTS; ++i) {
-        if ((store->source_streams[i].health_state < CQ0D_STREAM_UNINITIALIZED) ||
-            (store->source_streams[i].health_state > CQ0D_STREAM_RECOVERING)) {
+        const cq0d_source_stream_state_t *stream = &store->source_streams[i];
+
+        if ((stream->health_state < CQ0D_STREAM_UNINITIALIZED) ||
+            (stream->health_state > CQ0D_STREAM_RECOVERING) ||
+            !cq0d_ctx_bool_valid(&stream->initialized) ||
+            !cq0d_ctx_bool_valid(&stream->has_unexplained_gap) ||
+            !cq0d_ctx_bool_valid(&stream->historical_gap_recorded) ||
+            (stream->reserved[0] != 0U)) {
             return false;
         }
+
+        if (i == 0U) {
+            if ((stream->health_state != CQ0D_STREAM_UNINITIALIZED) ||
+                stream->initialized ||
+                stream->has_unexplained_gap ||
+                stream->historical_gap_recorded ||
+                (stream->last_monotonic_seq != 0ULL) ||
+                (stream->last_timestamp_ns != 0ULL) ||
+                (stream->last_heartbeat_ns != 0ULL)) {
+                return false;
+            }
+        } else {
+            if ((stream->health_state == CQ0D_STREAM_DEGRADED_GAP) &&
+                (!stream->has_unexplained_gap || !stream->historical_gap_recorded)) {
+                return false;
+            }
+            if ((stream->health_state == CQ0D_STREAM_RECOVERING) &&
+                ((stream->recovery_target_events < 2U) ||
+                 (stream->consecutive_healthy_events >= stream->recovery_target_events))) {
+                return false;
+            }
+            if ((stream->health_state == CQ0D_STREAM_DEGRADED_GAP) ||
+                (stream->health_state == CQ0D_STREAM_RECOVERING)) {
+                any_stream_degraded = true;
+            }
+        }
+    }
+
+    if (store->stream_telemetry_incomplete != any_stream_degraded) {
+        return false;
     }
 
     for (i = 0U; i < store->overflow_count; ++i) {
@@ -126,7 +218,9 @@ bool cq0d_context_store_is_valid(const cq0d_context_store_t *store)
         }
         if (rec->active &&
             ((rec->source < CQ0D_SOURCE_PROCESS_NOTIFY) ||
-             (rec->source > CQ0D_SOURCE_SYNTHETIC_HARNESS))) {
+             (rec->source > CQ0D_SOURCE_SYNTHETIC_HARNESS) ||
+             !cq0d_lifetime_id_is_valid(&rec->process_id) ||
+             !store->capacity_degraded)) {
             return false;
         }
     }
@@ -139,7 +233,76 @@ bool cq0d_context_store_is_valid(const cq0d_context_store_t *store)
             (slot->lineage_status < CQ0D_LINEAGE_UNRESOLVED) ||
             (slot->lineage_status > CQ0D_LINEAGE_PARENT_UNKNOWN_OR_UNSUPPORTED) ||
             (slot->reserved != 0U) ||
-            (slot->evidence_ref_count > CQ0D_MAX_EVIDENCE_REFS)) {
+            (slot->evidence_ref_count > CQ0D_MAX_EVIDENCE_REFS) ||
+            !cq0d_ctx_bool_valid(&slot->telemetry_incomplete) ||
+            !cq0d_ctx_bool_valid(&slot->evidence_history_truncated) ||
+            (slot->padding[0] != 0U) ||
+            (slot->padding[1] != 0U) ||
+            (slot->padding[2] != 0U) ||
+            (slot->padding[3] != 0U) ||
+            (slot->padding[4] != 0U) ||
+            (slot->padding[5] != 0U)) {
+            return false;
+        }
+
+        if ((slot->evidence_history_truncated != (slot->evidence_refs_discarded > 0U)) ||
+            (slot->evidence_history_truncated &&
+             (slot->evidence_ref_count != CQ0D_MAX_EVIDENCE_REFS))) {
+            return false;
+        }
+
+        if (slot->lifecycle_state == CQ0D_PROC_FREE) {
+            if (!cq0d_lifetime_id_is_zero(&slot->identity) ||
+                (slot->lineage_status != CQ0D_LINEAGE_UNRESOLVED) ||
+                (slot->parent_presence != CQ0D_PRESENCE_UNSPECIFIED) ||
+                !cq0d_lifetime_id_is_zero(&slot->parent_identity) ||
+                slot->telemetry_incomplete) {
+                return false;
+            }
+            continue;
+        }
+
+        if (!cq0d_lifetime_id_is_valid(&slot->identity) ||
+            (slot->lineage_status == CQ0D_LINEAGE_UNRESOLVED)) {
+            return false;
+        }
+
+        switch (slot->lineage_status) {
+        case CQ0D_LINEAGE_ROOT_PROCESS:
+            if ((slot->parent_presence != CQ0D_PRESENCE_MISSING) ||
+                !cq0d_lifetime_id_is_zero(&slot->parent_identity)) {
+                return false;
+            }
+            break;
+
+        case CQ0D_LINEAGE_PARENT_LINKED:
+            if ((slot->parent_presence != CQ0D_PRESENCE_PRESENT) ||
+                !cq0d_lifetime_id_is_valid(&slot->parent_identity)) {
+                return false;
+            }
+            break;
+
+        case CQ0D_LINEAGE_PARENT_EXITED:
+        case CQ0D_LINEAGE_PARENT_CONTEXT_UNAVAILABLE:
+        case CQ0D_LINEAGE_PARENT_OVERFLOW_LOST:
+            if ((slot->parent_presence != CQ0D_PRESENCE_PRESENT) ||
+                !cq0d_lifetime_id_is_valid(&slot->parent_identity) ||
+                !slot->telemetry_incomplete ||
+                ((slot->incomplete_reason_flags & CQ0D_INCOMPLETE_PARENT_LINEAGE) == 0U)) {
+                return false;
+            }
+            break;
+
+        case CQ0D_LINEAGE_PARENT_UNKNOWN_OR_UNSUPPORTED:
+            if ((slot->parent_presence == CQ0D_PRESENCE_PRESENT) ||
+                (slot->parent_presence == CQ0D_PRESENCE_MISSING) ||
+                !slot->telemetry_incomplete ||
+                ((slot->incomplete_reason_flags & CQ0D_INCOMPLETE_PARENT_LINEAGE) == 0U)) {
+                return false;
+            }
+            break;
+
+        default:
             return false;
         }
 
@@ -202,11 +365,15 @@ static void cq0d_record_exited_tombstone(
     cq0d_context_store_t *store,
     const cq0d_process_lifetime_id_t *lifetime_id)
 {
-    store->exited_tombstones[store->tombstone_head] = *lifetime_id;
-    store->tombstone_head = (store->tombstone_head + 1U) % CQ0D_EXITED_TOMBSTONE_CAPACITY;
-    if (store->tombstone_count < CQ0D_EXITED_TOMBSTONE_CAPACITY) {
+    if (store->tombstone_count == CQ0D_EXITED_TOMBSTONE_CAPACITY) {
+        store->tombstone_history_truncated = true;
+        cq0d_sat_add_u64(&store->tombstone_evictions, 1ULL);
+    } else {
         store->tombstone_count += 1U;
     }
+
+    store->exited_tombstones[store->tombstone_head] = *lifetime_id;
+    store->tombstone_head = (store->tombstone_head + 1U) % CQ0D_EXITED_TOMBSTONE_CAPACITY;
 }
 
 static void cq0d_record_overflow_event(
@@ -457,9 +624,30 @@ static void cq0d_handle_session_transition(
     }
 
     store->active_session_id = new_session_id;
+    /* Session transition invalidates prior-session Agent liveness until current-session heartbeat. */
+    store->agent_last_heartbeat_ns = 0ULL;
+    store->agent_heartbeat_session_id = 0ULL;
     cq0d_sat_inc_u32(&store->session_restart_count);
     cq0d_refresh_store_stream_incompleteness(store);
     cq0d_mark_active_processes_incomplete(store, CQ0D_INCOMPLETE_SESSION_RESTART);
+}
+
+cq0d_context_status_t cq0d_context_register_overflow_verifier(
+    cq0d_context_store_t *store,
+    cq0d_overflow_verifier_fn verifier_fn,
+    void *verifier_ctx)
+{
+    if (!cq0d_context_store_is_valid(store)) {
+        return CQ0D_CTX_ERR_CORRUPT_STORE;
+    }
+
+    if ((verifier_fn == NULL) && (verifier_ctx != NULL)) {
+        return CQ0D_CTX_ERR_INVALID_ARG;
+    }
+
+    store->overflow_verifier = verifier_fn;
+    store->overflow_verifier_ctx = verifier_ctx;
+    return CQ0D_CTX_OK;
 }
 
 cq0d_context_status_t cq0d_context_record_agent_heartbeat(
@@ -484,6 +672,7 @@ cq0d_context_status_t cq0d_context_record_agent_heartbeat(
         cq0d_handle_session_transition(store, session_id);
     }
 
+    store->agent_heartbeat_session_id = store->active_session_id;
     if (heartbeat_ns > store->agent_last_heartbeat_ns) {
         store->agent_last_heartbeat_ns = heartbeat_ns;
     }
@@ -623,35 +812,69 @@ cq0d_context_status_t cq0d_context_recover_capacity(
 
 cq0d_context_status_t cq0d_context_reconcile_overflow_epoch(
     cq0d_context_store_t *store,
-    uint64_t session_id,
-    uint64_t new_overflow_epoch,
-    uint64_t verified_at_ns)
+    const cq0d_overflow_reconciliation_evidence_t *evidence)
 {
     if (!cq0d_context_store_is_valid(store)) {
         return CQ0D_CTX_ERR_CORRUPT_STORE;
     }
 
-    if ((store->active_session_id == 0ULL) || (session_id > store->active_session_id)) {
+    if ((evidence == NULL) ||
+        (evidence->struct_size != (uint32_t)sizeof(*evidence)) ||
+        !cq0d_ctx_bool_valid(&evidence->inventory_complete) ||
+        !cq0d_ctx_bool_valid(&evidence->untracked_lifetimes_terminated) ||
+        !cq0d_ctx_bool_valid(&evidence->cryptographic_attestation_verified) ||
+        (evidence->padding[0] != 0U) ||
+        (evidence->padding[1] != 0U) ||
+        (evidence->padding[2] != 0U) ||
+        (evidence->padding[3] != 0U) ||
+        (evidence->padding[4] != 0U)) {
+        return CQ0D_CTX_ERR_INVALID_ARG;
+    }
+
+    if ((store->active_session_id == 0ULL) ||
+        (evidence->session_id > store->active_session_id)) {
         return CQ0D_CTX_ERR_SESSION_MISMATCH;
     }
-    if (session_id < store->active_session_id) {
+    if (evidence->session_id < store->active_session_id) {
         return CQ0D_CTX_ERR_SESSION_REGRESSION;
     }
 
-    if ((new_overflow_epoch <= store->overflow_epoch) ||
-        (store->active_count >= store->capacity) ||
-        (verified_at_ns < store->latest_overflow_timestamp_ns)) {
+    if (store->overflow_verifier == NULL) {
+        return CQ0D_CTX_ERR_VERIFIER_UNAVAILABLE;
+    }
+
+    if ((evidence->verifier_kind != CQ0D_VERIFIER_SIGNED_CONTROL_PLANE) ||
+        !evidence->cryptographic_attestation_verified) {
+        return CQ0D_CTX_ERR_VERIFIER_REJECTED;
+    }
+
+    if ((evidence->expected_prev_overflow_epoch != store->overflow_epoch) ||
+        (evidence->new_overflow_epoch <= store->overflow_epoch) ||
+        (evidence->verification_generation == 0ULL) ||
+        (evidence->verification_generation <= store->last_verification_generation) ||
+        (evidence->snapshot_timestamp_ns == 0ULL) ||
+        (evidence->snapshot_timestamp_ns < store->latest_overflow_timestamp_ns) ||
+        (evidence->expected_active_slots != store->active_count) ||
+        (evidence->observed_overflow_rejections != store->overflow_rejections) ||
+        !evidence->inventory_complete ||
+        !evidence->untracked_lifetimes_terminated ||
+        (store->active_count >= store->capacity)) {
         return CQ0D_CTX_ERR_RECOVERY_PRECONDITION;
     }
 
-    /* Authoritative control-plane snapshot reconciliation resolves untracked overflow population. */
+    if (!store->overflow_verifier(evidence, store->overflow_verifier_ctx)) {
+        return CQ0D_CTX_ERR_VERIFIER_REJECTED;
+    }
+
+    /* External verified control-plane snapshot resolves untracked overflow population. */
     memset(store->overflow_records, 0, sizeof(store->overflow_records));
     store->overflow_head = 0U;
     store->overflow_count = 0U;
     store->overflow_history_truncated = false;
     store->overflow_evicted_active_count = 0U;
     store->capacity_degraded = false;
-    store->overflow_epoch = new_overflow_epoch;
+    store->overflow_epoch = evidence->new_overflow_epoch;
+    store->last_verification_generation = evidence->verification_generation;
     cq0d_sat_inc_u32(&store->overflow_reconciliation_count);
     return CQ0D_CTX_OK;
 }
@@ -728,7 +951,9 @@ cq0d_context_freshness_t cq0d_context_compute_agent_freshness(
     uint64_t now_ns)
 {
     if (!cq0d_context_store_is_valid(store) ||
-        (store->agent_last_heartbeat_ns == 0ULL)) {
+        (store->active_session_id == 0ULL) ||
+        (store->agent_last_heartbeat_ns == 0ULL) ||
+        (store->agent_heartbeat_session_id != store->active_session_id)) {
         return CQ0D_FRESHNESS_MISSING;
     }
 
@@ -979,7 +1204,7 @@ static cq0d_context_status_t cq0d_mutate_process_create(
         } else if (cq0d_context_is_lifetime_overflow_rejected(store, &event->parent_id)) {
             resolved_lineage = CQ0D_LINEAGE_PARENT_OVERFLOW_LOST;
         } else {
-            resolved_lineage = CQ0D_LINEAGE_PARENT_NEVER_OBSERVED;
+            resolved_lineage = CQ0D_LINEAGE_PARENT_CONTEXT_UNAVAILABLE;
         }
     } else if (event->parent_presence == CQ0D_PRESENCE_MISSING) {
         resolved_lineage = CQ0D_LINEAGE_ROOT_PROCESS;
@@ -1026,7 +1251,7 @@ static cq0d_context_status_t cq0d_mutate_process_create(
         cq0d_sat_inc_u32(&slot->telemetry_gap_count);
     }
     if ((resolved_lineage == CQ0D_LINEAGE_PARENT_EXITED) ||
-        (resolved_lineage == CQ0D_LINEAGE_PARENT_NEVER_OBSERVED) ||
+        (resolved_lineage == CQ0D_LINEAGE_PARENT_CONTEXT_UNAVAILABLE) ||
         (resolved_lineage == CQ0D_LINEAGE_PARENT_OVERFLOW_LOST) ||
         (resolved_lineage == CQ0D_LINEAGE_PARENT_UNKNOWN_OR_UNSUPPORTED)) {
         slot->telemetry_incomplete = true;

@@ -34,15 +34,27 @@ typedef enum cq0d_stream_health {
     CQ0D_STREAM_RECOVERING = 3
 } cq0d_stream_health_t;
 
+/**
+ * Epistemically bounded parent-lineage classification:
+ * Absence from bounded active/tombstone/overflow windows yields
+ * CQ0D_LINEAGE_PARENT_CONTEXT_UNAVAILABLE rather than asserting the parent was
+ * never observed.
+ */
 typedef enum cq0d_lineage_status {
     CQ0D_LINEAGE_UNRESOLVED = 0,
     CQ0D_LINEAGE_ROOT_PROCESS = 1,
     CQ0D_LINEAGE_PARENT_LINKED = 2,
     CQ0D_LINEAGE_PARENT_EXITED = 3,
-    CQ0D_LINEAGE_PARENT_NEVER_OBSERVED = 4,
+    CQ0D_LINEAGE_PARENT_CONTEXT_UNAVAILABLE = 4,
     CQ0D_LINEAGE_PARENT_OVERFLOW_LOST = 5,
     CQ0D_LINEAGE_PARENT_UNKNOWN_OR_UNSUPPORTED = 6
 } cq0d_lineage_status_t;
+
+typedef enum cq0d_reconcile_verifier_kind {
+    CQ0D_VERIFIER_NONE = 0,
+    CQ0D_VERIFIER_UNTRUSTED_CALLER = 1,
+    CQ0D_VERIFIER_SIGNED_CONTROL_PLANE = 2
+} cq0d_reconcile_verifier_kind_t;
 
 enum cq0d_incomplete_reason_bits {
     CQ0D_INCOMPLETE_NONE = 0U,
@@ -72,7 +84,9 @@ typedef enum cq0d_context_status {
     CQ0D_CTX_ERR_CORRUPT_STORE = 15,
     CQ0D_CTX_ERR_RECOVERY_PRECONDITION = 16,
     CQ0D_CTX_ERR_SESSION_MISMATCH = 17,
-    CQ0D_CTX_ERR_PARENT_MISMATCH = 18
+    CQ0D_CTX_ERR_PARENT_MISMATCH = 18,
+    CQ0D_CTX_ERR_VERIFIER_UNAVAILABLE = 19,
+    CQ0D_CTX_ERR_VERIFIER_REJECTED = 20
 } cq0d_context_status_t;
 
 typedef struct cq0d_replay_entry {
@@ -110,6 +124,32 @@ typedef struct cq0d_overflow_record {
     uint8_t reserved[3];
 } cq0d_overflow_record_t;
 
+/**
+ * Structured evidence required to reconcile truncated overflow populations.
+ * The portable C17 core does not contain a cryptographic signature verifier;
+ * reconciliation requires both an externally registered trusted verifier
+ * callback (cq0d_overflow_verifier_fn) and verified evidence bindings.
+ */
+typedef struct cq0d_overflow_reconciliation_evidence {
+    uint32_t struct_size;
+    cq0d_reconcile_verifier_kind_t verifier_kind;
+    uint64_t session_id;
+    uint64_t expected_prev_overflow_epoch;
+    uint64_t new_overflow_epoch;
+    uint64_t verification_generation;
+    uint64_t snapshot_timestamp_ns;
+    uint32_t expected_active_slots;
+    uint32_t observed_overflow_rejections;
+    bool inventory_complete;
+    bool untracked_lifetimes_terminated;
+    bool cryptographic_attestation_verified;
+    uint8_t padding[5];
+} cq0d_overflow_reconciliation_evidence_t;
+
+typedef bool (*cq0d_overflow_verifier_fn)(
+    const cq0d_overflow_reconciliation_evidence_t *evidence,
+    void *verifier_ctx);
+
 typedef struct cq0d_ingest_receipt {
     uint32_t struct_size;
     cq0d_context_status_t context_status;
@@ -123,7 +163,7 @@ typedef struct cq0d_ingest_receipt {
 } cq0d_ingest_receipt_t;
 
 /**
- * Bounded per-process behavioral context. Model state is absent in Stage B1.1.2
+ * Bounded per-process behavioral context. Model state is absent in Stage B1.1.2.1
  * (model_generation remains 0U).
  * taint_origin_event_id is preserved permanently across rolling evidence_refs
  * truncation.
@@ -185,15 +225,20 @@ typedef struct cq0d_context_store {
     uint64_t total_missed_sequences;
     uint64_t stream_received_events;
     uint64_t replay_window_evictions;
+    uint64_t tombstone_evictions;
     uint64_t replay_epoch;
     uint64_t overflow_epoch;
+    uint64_t last_verification_generation;
     uint64_t latest_overflow_timestamp_ns;
     uint64_t overflow_untracked_events;
     uint64_t active_session_id;
+    uint64_t agent_heartbeat_session_id;
     uint64_t active_policy_generation;
     uint64_t collector_stale_threshold_ns;
     uint64_t agent_last_heartbeat_ns;
     uint64_t max_event_delay_ns;
+    cq0d_overflow_verifier_fn overflow_verifier;
+    void *overflow_verifier_ctx;
     cq0d_source_stream_state_t source_streams[CQ0D_SOURCE_STREAM_SLOTS];
     cq0d_process_context_t slots[CQ0D_MAX_PROCESS_CONTEXTS];
     cq0d_process_lifetime_id_t exited_tombstones[CQ0D_EXITED_TOMBSTONE_CAPACITY];
@@ -207,9 +252,10 @@ typedef struct cq0d_context_store {
     uint32_t overflow_count;
     bool stream_telemetry_incomplete;
     bool replay_history_truncated;
+    bool tombstone_history_truncated;
     bool capacity_degraded;
     bool overflow_history_truncated;
-    uint8_t padding[4];
+    uint8_t padding[3];
 } cq0d_context_store_t;
 
 bool cq0d_context_store_is_valid(const cq0d_context_store_t *store);
@@ -225,6 +271,11 @@ cq0d_context_status_t cq0d_context_store_init_with_profile(
     uint64_t policy_generation,
     uint64_t collector_stale_threshold_ns,
     uint64_t max_event_delay_ns);
+
+cq0d_context_status_t cq0d_context_register_overflow_verifier(
+    cq0d_context_store_t *store,
+    cq0d_overflow_verifier_fn verifier_fn,
+    void *verifier_ctx);
 
 cq0d_context_status_t cq0d_context_record_agent_heartbeat(
     cq0d_context_store_t *store,
@@ -250,9 +301,7 @@ cq0d_context_status_t cq0d_context_recover_capacity(
 
 cq0d_context_status_t cq0d_context_reconcile_overflow_epoch(
     cq0d_context_store_t *store,
-    uint64_t session_id,
-    uint64_t new_overflow_epoch,
-    uint64_t verified_at_ns);
+    const cq0d_overflow_reconciliation_evidence_t *evidence);
 
 cq0d_context_status_t cq0d_context_rotate_replay_epoch(
     cq0d_context_store_t *store,

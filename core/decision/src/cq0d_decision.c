@@ -20,8 +20,7 @@ static bool cq0d_policy_is_valid(const cq0d_hard_policy_t *policy)
         (policy->taint_mode < CQ0D_TAINT_MODE_STICKY_LIFETIME) ||
         (policy->taint_mode > CQ0D_TAINT_MODE_HYBRID_FLOOR_STICKY) ||
         ((policy->replay_truncation_policy != CQ0D_REPLAY_POLICY_SEQUENCE_BOUNDED_AFTER_WINDOW) &&
-         (policy->replay_truncation_policy != CQ0D_REPLAY_POLICY_ABSTAIN_UNTIL_EPOCH_ROTATION)) ||
-        (policy->padding[0] != 0U)) {
+         (policy->replay_truncation_policy != CQ0D_REPLAY_POLICY_ABSTAIN_UNTIL_EPOCH_ROTATION))) {
         return false;
     }
 
@@ -31,7 +30,8 @@ static bool cq0d_policy_is_valid(const cq0d_hard_policy_t *policy)
            cq0d_policy_bool_valid(&policy->abstain_on_stale_or_missing_context) &&
            cq0d_policy_bool_valid(&policy->abstain_on_incomplete_telemetry) &&
            cq0d_policy_bool_valid(&policy->abstain_on_expired_taint) &&
-           cq0d_policy_bool_valid(&policy->abstain_on_replay_truncation);
+           cq0d_policy_bool_valid(&policy->abstain_on_replay_truncation) &&
+           cq0d_policy_bool_valid(&policy->allow_unresolved_lineage_override);
 }
 
 static bool cq0d_has_unsupported_coverage(uint32_t coverage_flags)
@@ -358,6 +358,7 @@ cq0d_decision_status_t cq0d_decision_evaluate(
     out_result->collector_freshness = CQ0D_FRESHNESS_MISSING;
     out_result->stream_freshness = CQ0D_FRESHNESS_MISSING;
     out_result->replay_history_truncated = request->store->replay_history_truncated;
+    out_result->tombstone_history_truncated = request->store->tombstone_history_truncated;
     out_result->capacity_degraded =
         request->store->capacity_degraded || request->store->overflow_history_truncated;
     out_result->is_synthetic_evaluation =
@@ -400,6 +401,9 @@ cq0d_decision_status_t cq0d_decision_evaluate(
     ctx = cq0d_context_find_by_lifetime(request->store, &request->event->process_id);
     if (ctx != NULL) {
         out_result->lineage_status = ctx->lineage_status;
+        out_result->lineage_is_resolved =
+            (ctx->lineage_status == CQ0D_LINEAGE_ROOT_PROCESS) ||
+            (ctx->lineage_status == CQ0D_LINEAGE_PARENT_LINKED);
         if ((request->event->parent_presence == CQ0D_PRESENCE_PRESENT) &&
             ((ctx->parent_presence != CQ0D_PRESENCE_PRESENT) ||
              !cq0d_lifetime_id_equals(&request->event->parent_id, &ctx->parent_identity))) {
@@ -460,7 +464,9 @@ cq0d_decision_status_t cq0d_decision_evaluate(
          (request->policy->replay_truncation_policy == CQ0D_REPLAY_POLICY_ABSTAIN_UNTIL_EPOCH_ROTATION));
     unresolved_lineage =
         (ctx != NULL) &&
-        ((ctx->incomplete_reason_flags & CQ0D_INCOMPLETE_PARENT_LINEAGE) != 0U);
+        (((ctx->incomplete_reason_flags & CQ0D_INCOMPLETE_PARENT_LINEAGE) != 0U) ||
+         ((ctx->lineage_status != CQ0D_LINEAGE_ROOT_PROCESS) &&
+          (ctx->lineage_status != CQ0D_LINEAGE_PARENT_LINKED)));
 
     out_result->context_telemetry_incomplete =
         incomplete_telemetry || unsupported_coverage || abstain_for_replay ||
@@ -611,16 +617,19 @@ cq0d_decision_status_t cq0d_decision_evaluate(
         return CQ0D_DECISION_OK;
     }
 
-    if (unresolved_lineage && request->policy->abstain_on_incomplete_telemetry) {
-        cq0d_finalize_result(
-            out_result,
-            CQ0D_ACTION_ABSTAIN,
-            CQ0D_REASON_ABSTAIN_INCOMPLETE_LINEAGE,
-            CQ0D_CERTAINTY_UNCERTAIN_OR_DEGRADED,
-            0U,
-            request->event,
-            ctx);
-        return CQ0D_DECISION_OK;
+    if (unresolved_lineage) {
+        if (!request->policy->allow_unresolved_lineage_override) {
+            cq0d_finalize_result(
+                out_result,
+                CQ0D_ACTION_ABSTAIN,
+                CQ0D_REASON_ABSTAIN_INCOMPLETE_LINEAGE,
+                CQ0D_CERTAINTY_UNCERTAIN_OR_DEGRADED,
+                0U,
+                request->event,
+                ctx);
+            return CQ0D_DECISION_OK;
+        }
+        out_result->lineage_override_applied = true;
     }
 
     if (out_result->context_telemetry_incomplete && request->policy->abstain_on_incomplete_telemetry) {
