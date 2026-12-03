@@ -235,6 +235,13 @@ bool cq0d_context_store_is_valid(const cq0d_context_store_t *store)
         }
     }
 
+    const uint32_t known_incomplete_reason_mask =
+        (uint32_t)CQ0D_INCOMPLETE_TELEMETRY_FLAG |
+        (uint32_t)CQ0D_INCOMPLETE_SEQUENCE_GAP |
+        (uint32_t)CQ0D_INCOMPLETE_SESSION_RESTART |
+        (uint32_t)CQ0D_INCOMPLETE_CAPACITY_OVERFLOW |
+        (uint32_t)CQ0D_INCOMPLETE_PARENT_LINEAGE;
+
     for (i = 0U; i < CQ0D_MAX_PROCESS_CONTEXTS; ++i) {
         const cq0d_process_context_t *slot = &store->slots[i];
 
@@ -252,6 +259,11 @@ bool cq0d_context_store_is_valid(const cq0d_context_store_t *store)
             (slot->padding[3] != 0U) ||
             (slot->padding[4] != 0U) ||
             (slot->padding[5] != 0U)) {
+            return false;
+        }
+
+        if (((slot->incomplete_reason_flags & ~known_incomplete_reason_mask) != 0U) ||
+            (slot->telemetry_incomplete != (slot->incomplete_reason_flags != 0U))) {
             return false;
         }
 

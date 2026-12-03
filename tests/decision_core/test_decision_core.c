@@ -2865,6 +2865,110 @@ static int test_b1122_non_bypassable_capacity_degradation_policy(void)
     return 0;
 }
 
+static int test_incomplete_telemetry_reason_invariant_closure(void)
+{
+    cq0d_context_store_t base_store;
+    cq0d_context_store_t gap_store;
+    cq0d_context_store_t candidate;
+    cq0d_context_store_t corrupt;
+    seq_tracker_t seq;
+    cq0d_process_lifetime_id_t proc_clean = make_proc_id(7500U, 0x75000ULL, 1ULL, 1000ULL);
+    cq0d_process_lifetime_id_t proc_lineage = make_proc_id(7501U, 0x75001ULL, 2ULL, 1100ULL);
+    cq0d_process_lifetime_id_t missing_parent = make_proc_id(7599U, 0x75999ULL, 99ULL, 500ULL);
+    const cq0d_process_context_t *ctx_clean;
+    const cq0d_process_context_t *ctx_lineage;
+    cq0d_event_t ev;
+
+    seq_tracker_init(&seq);
+    ASSERT_EQ_U64(cq0d_context_store_init(&base_store, 1ULL, 1000000ULL), CQ0D_CTX_OK);
+
+    /* Case F: Clean root process (telemetry_incomplete=false, incomplete_reason_flags=0) + clean FREE slots */
+    ev = make_prod_event(1ULL, 1ULL, seq_next(&seq, CQ0D_SOURCE_PROCESS_NOTIFY), 1000ULL,
+        CQ0D_EVENT_PROCESS_CREATE, CQ0D_SOURCE_PROCESS_NOTIFY, proc_clean);
+    ASSERT_EQ_U64(cq0d_context_ingest_event(&base_store, &ev, 1ULL, NULL), CQ0D_CTX_OK);
+
+    /* Legitimate unresolved parent lineage process (CQ0D_INCOMPLETE_PARENT_LINEAGE) */
+    ev = make_prod_event(1ULL, 2ULL, seq_next(&seq, CQ0D_SOURCE_PROCESS_NOTIFY), 1100ULL,
+        CQ0D_EVENT_PROCESS_CREATE, CQ0D_SOURCE_PROCESS_NOTIFY, proc_lineage);
+    ev.parent_presence = CQ0D_PRESENCE_PRESENT;
+    ev.parent_id = missing_parent;
+    ASSERT_EQ_U64(cq0d_context_ingest_event(&base_store, &ev, 1ULL, NULL), CQ0D_CTX_OK);
+
+    ctx_clean = cq0d_context_find_by_lifetime(&base_store, &proc_clean);
+    ctx_lineage = cq0d_context_find_by_lifetime(&base_store, &proc_lineage);
+    ASSERT_TRUE((ctx_clean != NULL) && !ctx_clean->telemetry_incomplete &&
+                (ctx_clean->incomplete_reason_flags == CQ0D_INCOMPLETE_NONE));
+    ASSERT_TRUE((ctx_lineage != NULL) && ctx_lineage->telemetry_incomplete &&
+                (ctx_lineage->lineage_status == CQ0D_LINEAGE_PARENT_CONTEXT_UNAVAILABLE) &&
+                (ctx_lineage->incomplete_reason_flags == CQ0D_INCOMPLETE_PARENT_LINEAGE));
+    ASSERT_TRUE(base_store.slots[10].lifecycle_state == CQ0D_PROC_FREE);
+    ASSERT_TRUE(!base_store.slots[10].telemetry_incomplete &&
+                (base_store.slots[10].incomplete_reason_flags == CQ0D_INCOMPLETE_NONE));
+    ASSERT_TRUE(cq0d_context_store_is_valid(&base_store));
+
+    /* Case G: One known reason via natural sequence gap on FILE_MINIFILTER */
+    gap_store = base_store;
+    ev = make_prod_event(1ULL, 10ULL, 1ULL, 1200ULL,
+        CQ0D_EVENT_RESOURCE_OPEN, CQ0D_SOURCE_FILE_MINIFILTER, proc_clean);
+    ev.resource.metadata_presence = CQ0D_PRESENCE_PRESENT;
+    ev.resource.file_id = 700ULL;
+    ev.resource.resource_class = CQ0D_RESOURCE_DEVELOPER_WORKSPACE;
+    ASSERT_EQ_U64(cq0d_context_ingest_event(&gap_store, &ev, 1ULL, NULL), CQ0D_CTX_OK);
+
+    ev = make_prod_event(1ULL, 11ULL, 3ULL, 1300ULL,
+        CQ0D_EVENT_RESOURCE_OPEN, CQ0D_SOURCE_FILE_MINIFILTER, proc_clean);
+    ev.resource.metadata_presence = CQ0D_PRESENCE_PRESENT;
+    ev.resource.file_id = 701ULL;
+    ev.resource.resource_class = CQ0D_RESOURCE_DEVELOPER_WORKSPACE;
+    ASSERT_EQ_U64(cq0d_context_ingest_event(&gap_store, &ev, 1ULL, NULL), CQ0D_CTX_OK);
+    ASSERT_TRUE(gap_store.slots[0].telemetry_incomplete);
+    ASSERT_EQ_U64(gap_store.slots[0].incomplete_reason_flags, CQ0D_INCOMPLETE_SEQUENCE_GAP);
+    ASSERT_TRUE(cq0d_context_store_is_valid(&gap_store));
+
+    /* Case H: Multiple independent known reasons remain valid */
+    candidate = gap_store;
+    candidate.slots[0].incomplete_reason_flags =
+        (uint32_t)CQ0D_INCOMPLETE_SEQUENCE_GAP | (uint32_t)CQ0D_INCOMPLETE_CAPACITY_OVERFLOW;
+    ASSERT_TRUE(cq0d_context_store_is_valid(&candidate));
+
+    /* Case I: Valid incomplete-lineage process with added CQ0D_INCOMPLETE_CAPACITY_OVERFLOW */
+    candidate = base_store;
+    candidate.slots[1].incomplete_reason_flags |= (uint32_t)CQ0D_INCOMPLETE_CAPACITY_OVERFLOW;
+    ASSERT_TRUE(cq0d_context_store_is_valid(&candidate));
+
+    /* Rejection A: telemetry_incomplete == false with known nonzero reason */
+    corrupt = base_store;
+    corrupt.slots[0].telemetry_incomplete = false;
+    corrupt.slots[0].incomplete_reason_flags = CQ0D_INCOMPLETE_SEQUENCE_GAP;
+    ASSERT_TRUE(!cq0d_context_store_is_valid(&corrupt));
+
+    /* Rejection B: telemetry_incomplete == true with zero reason flags */
+    corrupt = base_store;
+    corrupt.slots[0].telemetry_incomplete = true;
+    corrupt.slots[0].incomplete_reason_flags = CQ0D_INCOMPLETE_NONE;
+    ASSERT_TRUE(!cq0d_context_store_is_valid(&corrupt));
+
+    /* Rejection C: Unknown bit alone */
+    corrupt = base_store;
+    corrupt.slots[0].telemetry_incomplete = true;
+    corrupt.slots[0].incomplete_reason_flags = (1U << 5);
+    ASSERT_TRUE(!cq0d_context_store_is_valid(&corrupt));
+
+    /* Rejection D: Unknown bit combined with a valid known reason */
+    corrupt = base_store;
+    corrupt.slots[0].telemetry_incomplete = true;
+    corrupt.slots[0].incomplete_reason_flags = (uint32_t)CQ0D_INCOMPLETE_SEQUENCE_GAP | (1U << 5);
+    ASSERT_TRUE(!cq0d_context_store_is_valid(&corrupt));
+
+    /* Rejection E: FREE slot with nonzero reason flags and telemetry_incomplete == false */
+    corrupt = base_store;
+    ASSERT_TRUE(corrupt.slots[10].lifecycle_state == CQ0D_PROC_FREE);
+    corrupt.slots[10].telemetry_incomplete = false;
+    corrupt.slots[10].incomplete_reason_flags = CQ0D_INCOMPLETE_SEQUENCE_GAP;
+    ASSERT_TRUE(!cq0d_context_store_is_valid(&corrupt));
+    return 0;
+}
+
 int main(void)
 {
     typedef struct test_case {
@@ -2907,7 +3011,8 @@ int main(void)
         { "test_b1121_semantic_store_invariant_validation", test_b1121_semantic_store_invariant_validation },
         { "test_b1122_verifier_authenticity_payload_and_forged_claims", test_b1122_verifier_authenticity_payload_and_forged_claims },
         { "test_b1122_verifier_registration_lifecycle_and_integrity", test_b1122_verifier_registration_lifecycle_and_integrity },
-        { "test_b1122_non_bypassable_capacity_degradation_policy", test_b1122_non_bypassable_capacity_degradation_policy }
+        { "test_b1122_non_bypassable_capacity_degradation_policy", test_b1122_non_bypassable_capacity_degradation_policy },
+        { "test_incomplete_telemetry_reason_invariant_closure", test_incomplete_telemetry_reason_invariant_closure }
     };
 
     const size_t total = sizeof(cases) / sizeof(cases[0]);
